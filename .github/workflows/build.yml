@@ -72,15 +72,32 @@ jobs:
           grep -q "B31" u60-install.sh
           cd ..
           python3 tests/check-boot-installer.py release/mwrt-u60pro-7.3.9-installer.tar.gz
-      - name: "Verify 4/4: boot image checks (size <= 70 MiB partition, Android boot + AVB footer)"
+      - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
           cd src
           IMG=kernel-7.3.9/mwrt-7.3.9-boot.img
           SZ=$(stat -c %s "$IMG"); echo "boot img size: $SZ"
           [ "$SZ" -le 73400320 ] || { echo "boot image exceeds 70 MiB partition"; exit 1; }
           [ "$(head -c 8 "$IMG")" = "ANDROID!" ] || { echo "bad boot magic"; exit 1; }
-          tail -c 65536 "$IMG" | grep -qa "AVB0" || { echo "no AVB footer"; exit 1; }
-          tar -tzf release/mwrt-u60pro-7.3.9-installer.tar.gz | grep -q "boot" || { echo "boot not in installer"; exit 1; }
+          python3 - "$IMG" <<'PY'
+          import struct, sys, subprocess, tempfile, os
+          img = open(sys.argv[1], 'rb').read()
+          pgsz = struct.unpack_from('<I', img, 36)[0]
+          hdr_ver = struct.unpack_from('<I', img, 40)[0]
+          assert pgsz == 4096 and hdr_ver == 2, f"unexpected header: page={pgsz} ver={hdr_ver}"
+          body, tail = img[:-pgsz], img[-pgsz:]
+          sig = tail[:256]
+          assert sig != b"\x00" * 256 and tail[256:] == b"\x00" * (pgsz - 256), "bad signature tail layout"
+          d = tempfile.mkdtemp()
+          open(d + '/body', 'wb').write(body); open(d + '/sig', 'wb').write(sig)
+          pub = subprocess.check_output(['openssl', 'rsa', '-in', 'kernel-7.3.9/keys/vble-qti.key', '-pubout'], stderr=subprocess.DEVNULL)
+          open(d + '/pub.pem', 'wb').write(pub)
+          r = subprocess.run(['openssl', 'dgst', '-sha256', '-verify', d + '/pub.pem', '-signature', d + '/sig', d + '/body'], capture_output=True, text=True)
+          print(r.stdout, r.stderr)
+          assert r.returncode == 0 and 'Verified OK' in r.stdout, "AVB_LE signature verification FAILED"
+          print("AVB_LE RSA-2048/SHA-256 signature verified over", len(body), "bytes")
+          PY
+          tar -tzf release/mwrt-u60pro-7.3.9-installer.tar.gz | grep -qi "boot" || { echo "boot not in installer"; exit 1; }
           sha256sum "$IMG" release/* | tee ../SHA256SUMS
       - name: Record built upstream commit
         run: |
