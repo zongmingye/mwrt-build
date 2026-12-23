@@ -33,13 +33,26 @@ jobs:
           sudo apt install -y build-essential clang lld llvm flex bison gawk gettext \
             git curl wget rsync unzip xz-utils file python3 python3-distutils-extra \
             python3-setuptools libncurses-dev libssl-dev zlib1g-dev swig golang-go
-      - name: Clone upstream at pinned commit
+      - name: Check upstream for updates and clone the latest commit
         run: |
+          LATEST=$(git ls-remote "$UPSTREAM" HEAD | cut -f1)
+          [ -n "$LATEST" ] || { echo "cannot query upstream"; exit 1; }
+          LAST=$(cat self/.last-built-upstream 2>/dev/null || echo none)
+          REQ="${{ github.event.inputs.upstream_ref }}"
+          echo "upstream latest : $LATEST"
+          echo "last built      : $LAST"
+          echo "requested ref   : ${REQ:-<none>}"
+          if [ "$LATEST" = "$LAST" ]; then echo "NOTE: no new upstream commits since last successful build (rebuilding anyway)"; else echo "New upstream commit detected, building latest"; fi
           git clone "$UPSTREAM" src
           cd src
-          REF="${{ github.event.inputs.upstream_ref }}"
-          [ -n "$REF" ] && git checkout "$REF"
+          if [ -n "$REQ" ] && [ "$REQ" != "$LATEST" ] && [ "$REQ" != "main" ]; then
+            echo "Requested ref differs from latest; using requested ref (manual override)"
+            git checkout "$REQ"
+          else
+            git checkout "$LATEST"
+          fi
           git rev-parse HEAD | tee ../UPSTREAM_SHA
+          git log -3 --format='%h %ad %s' --date=short | tee -a "$GITHUB_STEP_SUMMARY"
       - name: "Verify 1/4: decrypt device firmware, check SHA256, install into source tree"
         env:
           FW_PASS: ${{ secrets.FW_PASS }}
