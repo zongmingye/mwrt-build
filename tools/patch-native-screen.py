@@ -4,6 +4,7 @@
    connected via /tmp/u60-stk-cat.sock (wake-on-event, zero password persistence).
 2. Incoming SMS popup modal (with highlighted verification code & wrapped Chinese body).
 """
+import re
 import sys
 from pathlib import Path
 
@@ -19,15 +20,15 @@ inc_anchor = "#include <sys/socket.h>"
 assert inc_anchor in s, "missing sys/socket.h anchor"
 s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h\"", 1)
 
-# 1b. Add SUB_DIALER enum value
-sub_anchor = "    SUB_LATENCY    = 22,\n};"
-assert sub_anchor in s, "missing SUB_LATENCY anchor"
-s = s.replace(sub_anchor, "    SUB_LATENCY    = 22,\n    SUB_DIALER     = 23,\n};", 1)
+# 1b. Add SUB_DIALER enum value (resilient to new upstream SUB_* items)
+m_sub = re.search(r"(SUB_LATENCY\s*=\s*22,[\s\S]*?)(\n\};)", s)
+assert m_sub, "missing SUB_LATENCY enum block"
+s = s[:m_sub.start(2)] + "\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
 
-# 2. Add new ACT_* enum values
-act_anchor = "    ACT_CHPROBE_SELECT_CH,\n};"
-assert act_anchor in s, "missing ACT enum anchor"
-s = s.replace(act_anchor, """    ACT_CHPROBE_SELECT_CH,
+# 2. Add new ACT_* enum values (resilient to new upstream ACT_* items)
+m_act = re.search(r"(ACT_CHPROBE_SELECT_CH,[\s\S]*?)(\n\};)", s)
+assert m_act, "missing ACT enum block"
+s = s[:m_act.start(2)] + """
     ACT_STK_DIGIT,
     ACT_STK_DEL,
     ACT_STK_CLR,
@@ -39,8 +40,7 @@ s = s.replace(act_anchor, """    ACT_CHPROBE_SELECT_CH,
     ACT_DIAL_CHAR,
     ACT_DIAL_DEL,
     ACT_DIAL_CLR,
-    ACT_DIAL_CALL,
-};""", 1)
+    ACT_DIAL_CALL,""" + s[m_act.start(2):]
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
 nav_anchor = "    char     toast[96];\n    uint32_t toast_until;\n} ui_nav_t;"
