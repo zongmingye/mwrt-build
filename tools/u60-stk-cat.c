@@ -28,9 +28,12 @@
 #define SERVICE_CAT 10
 #define MODEM_NODE  3
 
-#define QMI_CAT_SET_EVENT_REPORT 0x0001
-#define QMI_CAT_EVENT_REPORT_IND 0x0001
-#define QMI_CAT_SEND_TR          0x0021
+#define QMI_CAT_SET_EVENT_REPORT     0x0001
+#define QMI_CAT_EVENT_REPORT_IND     0x0001
+#define QMI_CAT_SEND_TR              0x0021
+#define QMI_CAT_GET_TERMINAL_PROFILE 0x0025
+#define QMI_CAT_GET_CONFIGURATION    0x002B
+#define QMI_CAT_SET_CONFIGURATION    0x002C
 
 /* Event report mask bits (QMI_CAT_SET_EVENT_REPORT TLV 0x10) */
 #define CAT_EVT_DISPLAY_TEXT      (1u << 0)
@@ -535,6 +538,54 @@ static void format_prompt_json(const stk_prompt_t *p, char *buf, size_t cap) {
     snprintf(buf + pos, cap - pos, "]}\n");
 }
 
+static void qmi_cat_dump_diag(qmi_cat_t *m) {
+    uint8_t resp[512];
+    size_t rlen = 0;
+
+    /* 1. QMI_CAT_GET_CONFIGURATION (0x002B) */
+    if (qmi_send_req(m, QMI_CAT_GET_CONFIGURATION, NULL, 0, resp, sizeof(resp), &rlen) == 0) {
+        fprintf(stderr, "[u60-stk-cat] GET_CONFIGURATION (%zu B):", rlen);
+        const uint8_t *q = resp;
+        size_t rem = rlen;
+        while (rem >= 3) {
+            uint8_t t = q[0]; uint16_t l = le16(q + 1);
+            if (3u + l > rem) break;
+            if (t != 0x02) {
+                fprintf(stderr, " TLV[0x%02x len=%u]=", t, l);
+                for (uint16_t i = 0; i < l && i < 40; i++) fprintf(stderr, "%02x", q[3 + i]);
+            }
+            q += 3 + l; rem -= 3 + l;
+        }
+        fprintf(stderr, "\n");
+    }
+
+    /* 2. QMI_CAT_GET_TERMINAL_PROFILE (0x0025) for Slot 1 */
+    uint8_t tp_req[8] = { 0x01, 0x01, 0x00, 0x01 }; /* TLV 0x01: slot=1 */
+    if (qmi_send_req(m, QMI_CAT_GET_TERMINAL_PROFILE, tp_req, 4, resp, sizeof(resp), &rlen) == 0) {
+        const uint8_t *q = resp;
+        size_t rem = rlen;
+        while (rem >= 3) {
+            uint8_t t = q[0]; uint16_t l = le16(q + 1);
+            if (3u + l > rem) break;
+            if (t == 0x01 && l >= 2) {
+                uint8_t tp_len = q[3];
+                const uint8_t *tp = q + 4;
+                if (1u + tp_len > l) tp_len = (uint8_t)(l - 1);
+                fprintf(stderr, "[u60-stk-cat] TERMINAL_PROFILE(slot1, %u B): ", tp_len);
+                for (uint8_t i = 0; i < tp_len; i++) fprintf(stderr, "%02x", tp[i]);
+                fprintf(stderr, "\n");
+                if (tp_len >= 12) {
+                    fprintf(stderr,
+                        "[u60-stk-cat]   SMS-PP=%d DISPLAY_TEXT=%d GET_INKEY=%d GET_INPUT=%d SELECT_ITEM=%d SEND_SMS=%d BIP_OPEN=%d\n",
+                        !!(tp[0] & 0x02), !!(tp[2] & 0x01), !!(tp[2] & 0x02),
+                        !!(tp[2] & 0x04), !!(tp[3] & 0x01), !!(tp[3] & 0x02), !!(tp[11] & 0x01));
+                }
+            }
+            q += 3 + l; rem -= 3 + l;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) g_verbose = true;
@@ -552,6 +603,7 @@ int main(int argc, char **argv) {
     }
     if (g_verbose) {
         fprintf(stderr, "[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat.addr.sq_node, cat.addr.sq_port);
+        qmi_cat_dump_diag(&cat);
     }
 
     uint32_t mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
@@ -596,6 +648,10 @@ int main(int argc, char **argv) {
             struct sockaddr_qrtr from;
             socklen_t flen = sizeof(from);
             ssize_t n = recvfrom(cat.fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
+            if (g_verbose && n >= 7) {
+                fprintf(stderr, "[u60-stk-cat] RX QMI ctrl=0x%02x txn=0x%04x msg=0x%04x len=%zd\n",
+                        rx[0], le16(rx + 1), le16(rx + 3), n);
+            }
             if (n >= 7 && rx[0] == 0x04 && le16(rx + 3) == QMI_CAT_EVENT_REPORT_IND) {
                 const uint8_t *q = rx + 7;
                 size_t rem = (size_t)n - 7;
