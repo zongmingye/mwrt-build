@@ -108,6 +108,8 @@ static void voice_dial_async(const char *num)
     }
 }
 
+static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th);
+
 static int g_stk_fd = -1;
 
 static void stk_try_connect(void)
