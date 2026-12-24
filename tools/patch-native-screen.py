@@ -40,7 +40,9 @@ s = s[:m_act.start(2)] + """
     ACT_DIAL_CHAR,
     ACT_DIAL_DEL,
     ACT_DIAL_CLR,
-    ACT_DIAL_CALL,""" + s[m_act.start(2):]
+    ACT_DIAL_CALL,
+    ACT_VOICE_DTMF_TOGGLE,
+    ACT_VOICE_DTMF_KEY,""" + s[m_act.start(2):]
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
 nav_anchor = "    char     toast[96];\n    uint32_t toast_until;\n} ui_nav_t;"
@@ -103,6 +105,21 @@ static void voice_dial_async(const char *num)
     if (pid == 0) {
         char req[96];
         snprintf(req, sizeof(req), "{\\"cmd\\":\\"dial\\",\\"number\\":\\"%s\\"}", clean);
+        execl("/usr/libexec/u60-voiced", "u60-voiced", "ctl", req, (char *)NULL);
+        _exit(127);
+    }
+}
+
+static int  g_call_dtmf_open = 0;
+static char g_call_dtmf_buf[24] = "";
+
+static void voice_dtmf_async(char digit)
+{
+    if (!((digit >= '0' && digit <= '9') || digit == '*' || digit == '#')) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char req[48];
+        snprintf(req, sizeof(req), "{\\"cmd\\":\\"dtmf\\",\\"digit\\":\\"%c\\"}", digit);
         execl("/usr/libexec/u60-voiced", "u60-voiced", "ctl", req, (char *)NULL);
         _exit(127);
     }
@@ -486,7 +503,12 @@ assert render_anchor in s, "missing render_frame modal anchor"
 s = s.replace(render_anchor, """    if (nv->sms_popup_open && ms_before(now_ms, nv->sms_popup_until))
         draw_sms_popup_modal(g, s, nv, now_ms, th);
     if (nv->pwr_sheet) draw_power_sheet(g, nv, now_ms, th);
-    if (is_voice_call_active(s)) draw_call_modal(g, s, now_ms, th);
+    if (is_voice_call_active(s)) {
+        draw_call_modal(g, s, now_ms, th);
+    } else {
+        g_call_dtmf_open = 0;
+        g_call_dtmf_buf[0] = '\\0';
+    }
     if (nv->stk_open) draw_stk_modal(g, nv, now_ms, th);""", 1)
 
 # 6. Handle touch actions in handle_action()
@@ -574,6 +596,21 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
             show_toast(nv, "正在拨号...", now_ms);
         }
         break;
+    case ACT_VOICE_DTMF_TOGGLE:
+        g_call_dtmf_open = !g_call_dtmf_open;
+        break;
+    case ACT_VOICE_DTMF_KEY: {
+        char ch = (char)param;
+        int blen = (int)strlen(g_call_dtmf_buf);
+        if (blen >= 16) {
+            memmove(g_call_dtmf_buf, g_call_dtmf_buf + 1, 16);
+            blen = 15;
+        }
+        g_call_dtmf_buf[blen] = ch;
+        g_call_dtmf_buf[blen + 1] = '\\0';
+        voice_dtmf_async(ch);
+        break;
+    }
     case ACT_CLOSE_MODAL:""", 1)
 
 # 6b. Add Dialpad shortcut card at top of SUB_VOICE_LOG
@@ -606,7 +643,57 @@ disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th)
 assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
 s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
 
-# 6d. Enhance draw_call_modal: add green Answer button on incoming + USB headset status
+# 6d. Enhance draw_call_modal: add In-Call DTMF keypad + green Answer button + USB headset status
+call_start_anchor = "    gfx_glass_card(g, 16, 74, 288, 330, 24, 1);"
+assert call_start_anchor in s, "missing draw_call_modal card anchor"
+s = s.replace(call_start_anchor, '''    if (g_call_dtmf_open && !incoming && !vm_act) {
+        /* Full-screen In-Call DTMF Dialpad */
+        gfx_glass_card(g, 8, 14, 304, 452, 20, 1);
+
+        char hdr[48];
+        int d = s->voice_duration >= 0 ? s->voice_duration : 0;
+        snprintf(hdr, sizeof(hdr), "%s  %02d:%02d",
+                 s->voice_number[0] ? s->voice_number : "通话中", d / 60, d % 60);
+        gfx_text_vcenter(g, FONT_UI, 13, 20, 36, hdr, RGB(110, 231, 183), 255, ALIGN_LEFT);
+
+        gfx_round_rect(g, 244, 22, 58, 28, 14, RGB(51, 65, 85), 230, th->txt_sub, 100);
+        gfx_text_vcenter(g, FONT_UI, 12, 273, 36, "收起", th->txt_main, 255, ALIGN_CENTER);
+        gfx_hit_add(g, 238, 18, 68, 36, ACT_VOICE_DTMF_TOGGLE, 0);
+
+        /* Pressed DTMF digits display */
+        gfx_round_rect(g, 18, 58, 284, 40, 12, RGB(15, 23, 42), 235, th->accent, g_call_dtmf_buf[0] ? 185 : 70);
+        if (g_call_dtmf_buf[0]) {
+            gfx_text_vcenter(g, FONT_NUM, 22, 160, 78, g_call_dtmf_buf, RGB(255, 214, 10), 255, ALIGN_CENTER);
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 12, 160, 78, "点击数字键发送 DTMF 菜单按键", th->txt_muted, 210, ALIGN_CENTER);
+        }
+
+        /* 3x4 DTMF Keypad */
+        static const char *KLAB[12] = { "1","2","3","4","5","6","7","8","9","*","0","#" };
+        for (int idx = 0; idx < 12; idx++) {
+            int col = idx % 3, row = idx / 3;
+            int bx = 18 + col * 96, by = 110 + row * 68;
+            gfx_round_rect(g, bx, by, 88, 56, 14, RGB(30, 41, 59), 230, th->txt_sub, 95);
+            gfx_text_vcenter(g, FONT_NUM, 24, bx + 44, by + 28, KLAB[idx], RGB(255, 255, 255), 255, ALIGN_CENTER);
+            gfx_hit_add(g, bx, by, 88, 56, ACT_VOICE_DTMF_KEY, (int)(unsigned char)KLAB[idx][0]);
+        }
+
+        /* Bottom controls: 静音 + 挂断 */
+        gfx_round_rect(g, 18, 400, 136, 48, 24,
+                       s->voice_muted ? RGB(245, 158, 11) : RGB(51, 65, 85),
+                       235, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 14, 86, 424,
+                         s->voice_muted ? "取消静音" : "静音", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 14, 396, 144, 56, ACT_VOICE_MUTE, 0);
+
+        gfx_round_rect(g, 166, 400, 136, 48, 24, RGB(220, 38, 38), 240, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 234, 424, "挂断", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 162, 396, 144, 56, ACT_VOICE_HANGUP, 0);
+        return;
+    }
+
+    gfx_glass_card(g, 16, 74, 288, 338, 24, 1);''', 1)
+
 call_hint_anchor = '''    if (incoming) {
         gfx_round_rect(g, 32, 330, 120, 46, 23, RGB(220, 38, 38), 238, RGB(255, 255, 255), 45);
         gfx_text_vcenter(g, FONT_UI, 15, 92, 353, "挂断", RGB(255, 255, 255), 255, ALIGN_CENTER);
@@ -615,8 +702,24 @@ call_hint_anchor = '''    if (incoming) {
         gfx_round_rect(g, 168, 330, 120, 46, 23, RGB(139, 92, 246), 238, RGB(255, 255, 255), 45);
         gfx_text_vcenter(g, FONT_UI, 15, 228, 353, "转留言", RGB(255, 255, 255), 255, ALIGN_CENTER);
         gfx_hit_add(g, 164, 326, 128, 54, ACT_VOICE_DIVERT_VM, 0);
+    } else if (vm_act) {
+        gfx_round_rect(g, 66, 330, 188, 46, 23, RGB(220, 38, 38), 238, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 160, 353, "结束留言", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 60, 326, 200, 54, ACT_VOICE_HANGUP, 0);
+    } else {
+        gfx_round_rect(g, 32, 330, 120, 46, 23,
+                       s->voice_muted ? RGB(245, 158, 11) : RGB(255, 255, 255),
+                       s->voice_muted ? 230 : 32, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 14, 92, 353,
+                         s->voice_muted ? "取消静音" : "静音",
+                         RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 28, 326, 128, 54, ACT_VOICE_MUTE, 0);
+
+        gfx_round_rect(g, 168, 330, 120, 46, 23, RGB(220, 38, 38), 238, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 228, 353, "挂断", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 164, 326, 128, 54, ACT_VOICE_HANGUP, 0);
     }'''
-assert call_hint_anchor in s, "missing draw_call_modal incoming buttons anchor"
+assert call_hint_anchor in s, "missing draw_call_modal buttons anchor"
 s = s.replace(call_hint_anchor, '''    {
         char hs_name[48] = "";
         if (usb_headset_connected(hs_name, sizeof(hs_name))) {
@@ -632,9 +735,29 @@ s = s.replace(call_hint_anchor, '''    {
         gfx_text_vcenter(g, FONT_UI, 15, 230, 344, "接听", RGB(255, 255, 255), 255, ALIGN_CENTER);
         gfx_hit_add(g, 162, 318, 136, 52, ACT_VOICE_ANSWER, 0);
 
-        gfx_round_rect(g, 92, 372, 136, 26, 13, RGB(139, 92, 246), 190, RGB(255, 255, 255), 40);
-        gfx_text_vcenter(g, FONT_UI, 12, 160, 385, "转语音留言", RGB(255, 255, 255), 245, ALIGN_CENTER);
-        gfx_hit_add(g, 88, 370, 144, 30, ACT_VOICE_DIVERT_VM, 0);
+        gfx_round_rect(g, 92, 374, 136, 28, 14, RGB(139, 92, 246), 195, RGB(255, 255, 255), 40);
+        gfx_text_vcenter(g, FONT_UI, 12, 160, 388, "转语音留言", RGB(255, 255, 255), 245, ALIGN_CENTER);
+        gfx_hit_add(g, 88, 372, 144, 32, ACT_VOICE_DIVERT_VM, 0);
+    } else if (vm_act) {
+        gfx_round_rect(g, 66, 330, 188, 46, 23, RGB(220, 38, 38), 238, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 160, 353, "结束留言", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 60, 326, 200, 54, ACT_VOICE_HANGUP, 0);
+    } else {
+        gfx_round_rect(g, 26, 322, 128, 44, 22,
+                       s->voice_muted ? RGB(245, 158, 11) : RGB(255, 255, 255),
+                       s->voice_muted ? 230 : 32, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 14, 90, 344,
+                         s->voice_muted ? "取消静音" : "静音",
+                         RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 22, 318, 136, 52, ACT_VOICE_MUTE, 0);
+
+        gfx_round_rect(g, 166, 322, 128, 44, 22, RGB(220, 38, 38), 238, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 230, 344, "挂断", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 162, 318, 136, 52, ACT_VOICE_HANGUP, 0);
+
+        gfx_round_rect(g, 82, 374, 156, 28, 14, RGB(14, 165, 233), 215, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 12, 160, 388, "拨号盘 (DTMF)", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 76, 372, 168, 34, ACT_VOICE_DTMF_TOGGLE, 0);
     }''', 1)
 
 # 7. Trigger SMS popup on new SMS wake (both screen-off and screen-on)
