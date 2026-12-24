@@ -238,46 +238,82 @@ static void draw_stk_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, co
 
     gfx_glass_card(g, 8, 14, 304, 452, 20, 1);
 
+    /* Extract embedded dynamic/message verification code if present */
+    char code_buf[16] = "";
+    extract_sms_code_fallback(nv->stk_text, code_buf, sizeof(code_buf));
+
+    const char *title = "SIM 快捷确认";
+    if (nv->stk_cmd == 0x23) {
+        if (code_buf[0])      title = "SIM 动态口令认证";
+        else if (nv->stk_hide) title = "SIM 固定口令认证";
+        else                   title = "SIM 口令输入";
+    } else if (nv->stk_cmd == 0x24) {
+        title = "SIM 卡菜单";
+    } else {
+        title = code_buf[0] ? "SIM 消息认证" : "SIM 一键认证";
+    }
+
     /* Header + countdown */
-    gfx_text_vcenter(g, FONT_UI, 15, 22, 36, "SIM 快捷确认", th->accent, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 15, 22, 34, title, th->accent, 255, ALIGN_LEFT);
     uint32_t rem_s = ms_before(now_ms, nv->stk_deadline) ? ((nv->stk_deadline - now_ms + 999) / 1000) : 0;
     char tbuf[24];
     snprintf(tbuf, sizeof(tbuf), "%us", (unsigned)rem_s);
-    gfx_text_vcenter(g, FONT_UI, 12, 298, 36, tbuf, th->txt_muted, 230, ALIGN_RIGHT);
+    gfx_text_vcenter(g, FONT_UI, 12, 298, 34, tbuf, th->txt_muted, 230, ALIGN_RIGHT);
 
-    char wlines[8][128];
+    char wlines[10][128];
     if (nv->stk_cmd == 0x23) {
-        /* GET_INPUT: prompt text + masked password box + 3x4 numeric keypad */
-        int nl = utf8_wrap_lines(nv->stk_text, FONT_UI, 13, 276, wlines, 3);
-        for (int i = 0; i < nl; i++)
-            gfx_text_vcenter(g, FONT_UI, 13, 22, 60 + i * 20, wlines[i], th->txt_main, 245, ALIGN_LEFT);
+        /* Mode 3 (动态口令认证) or Mode 4 (固定口令认证) */
+        if (code_buf[0]) {
+            /* Highlighted dynamic code pill right above the prompt & input box */
+            gfx_round_rect(g, 22, 50, 276, 38, 12, RGB(12, 28, 56), 240, RGB(255, 204, 0), 225);
+            gfx_text_vcenter(g, FONT_UI, 26, 160, 69, code_buf, RGB(255, 214, 10), 255, ALIGN_CENTER);
+            int nl = utf8_wrap_lines(nv->stk_text, FONT_UI, 11, 276, wlines, 2);
+            for (int i = 0; i < nl; i++)
+                gfx_text_vcenter(g, FONT_UI, 11, 22, 98 + i * 15, wlines[i], th->txt_sub, 235, ALIGN_LEFT);
+        } else {
+            /* Fixed password / general GET_INPUT: up to 4 compact lines */
+            int nl = utf8_wrap_lines(nv->stk_text, FONT_UI, 12, 276, wlines, 4);
+            for (int i = 0; i < nl; i++)
+                gfx_text_vcenter(g, FONT_UI, 12, 22, 56 + i * 17, wlines[i], th->txt_main, 245, ALIGN_LEFT);
+        }
 
-        /* Password input box */
-        gfx_round_rect(g, 22, 120, 276, 40, 12, RGB(15, 23, 42), 240, th->accent, 190);
+        /* Password / OTP input box + length indicator */
         int plen = (int)strlen(nv->stk_pin);
+        int ok_ready = (plen >= nv->stk_min);
+        gfx_round_rect(g, 22, 126, 276, 38, 12, RGB(15, 23, 42), 240, ok_ready ? th->accent : th->txt_sub, 195);
         if (plen == 0) {
-            gfx_text_vcenter(g, FONT_UI, 13, 160, 140, "请输入确认口令", th->txt_muted, 200, ALIGN_CENTER);
+            char hint[48];
+            if (nv->stk_min > 0 && nv->stk_max > nv->stk_min)
+                snprintf(hint, sizeof(hint), "请输入 %d-%d 位口令", nv->stk_min, nv->stk_max);
+            else if (nv->stk_min > 0)
+                snprintf(hint, sizeof(hint), "请输入 %d 位口令", nv->stk_min);
+            else
+                snprintf(hint, sizeof(hint), "请输入确认口令");
+            gfx_text_vcenter(g, FONT_UI, 13, 160, 145, hint, th->txt_muted, 200, ALIGN_CENTER);
         } else if (nv->stk_hide) {
             char mask[64] = "";
             for (int i = 0; i < plen && i < 16; i++) strcat(mask, "• ");
-            gfx_text_vcenter(g, FONT_UI, 18, 160, 140, mask, RGB(255, 255, 255), 255, ALIGN_CENTER);
+            gfx_text_vcenter(g, FONT_UI, 18, 152, 145, mask, RGB(255, 255, 255), 255, ALIGN_CENTER);
         } else {
-            gfx_text_vcenter(g, FONT_UI, 18, 160, 140, nv->stk_pin, RGB(255, 255, 255), 255, ALIGN_CENTER);
+            gfx_text_vcenter(g, FONT_UI, 18, 152, 145, nv->stk_pin, RGB(255, 255, 255), 255, ALIGN_CENTER);
         }
+        char cnt[16];
+        snprintf(cnt, sizeof(cnt), "%d/%d", plen, nv->stk_max);
+        gfx_text_vcenter(g, FONT_UI, 11, 290, 145, cnt, ok_ready ? RGB(52, 211, 153) : th->txt_muted, 220, ALIGN_RIGHT);
 
         /* 3x4 numeric keypad */
         static const char *KLAB[12] = { "1","2","3","4","5","6","7","8","9","清空","0","退格" };
         for (int idx = 0; idx < 12; idx++) {
             int col = idx % 3, row = idx / 3;
-            int bx = 22 + col * 94, by = 172 + row * 56;
-            gfx_round_rect(g, bx, by, 86, 48, 14, RGB(30, 41, 59), 225, th->txt_sub, 85);
+            int bx = 22 + col * 94, by = 174 + row * 55;
+            gfx_round_rect(g, bx, by, 86, 47, 14, RGB(30, 41, 59), 225, th->txt_sub, 85);
             gfx_text_vcenter(g, FONT_UI, (idx == 9 || idx == 11) ? 13 : 20,
-                             bx + 43, by + 24, KLAB[idx], th->txt_main, 255, ALIGN_CENTER);
-            if (idx == 9)       gfx_hit_add(g, bx, by, 86, 48, ACT_STK_CLR, 0);
-            else if (idx == 11) gfx_hit_add(g, bx, by, 86, 48, ACT_STK_DEL, 0);
+                             bx + 43, by + 23, KLAB[idx], th->txt_main, 255, ALIGN_CENTER);
+            if (idx == 9)       gfx_hit_add(g, bx, by, 86, 47, ACT_STK_CLR, 0);
+            else if (idx == 11) gfx_hit_add(g, bx, by, 86, 47, ACT_STK_DEL, 0);
             else {
                 int dig = (idx == 10) ? 0 : (idx + 1);
-                gfx_hit_add(g, bx, by, 86, 48, ACT_STK_DIGIT, dig);
+                gfx_hit_add(g, bx, by, 86, 47, ACT_STK_DIGIT, dig);
             }
         }
 
@@ -286,8 +322,10 @@ static void draw_stk_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, co
         gfx_text_vcenter(g, FONT_UI, 15, 88, 427, "取消", th->txt_main, 255, ALIGN_CENTER);
         gfx_hit_add(g, 22, 404, 132, 46, ACT_STK_CANCEL, 0);
 
-        gfx_round_rect(g, 166, 404, 132, 46, 14, th->accent, 240, th->accent, 255);
-        gfx_text_vcenter(g, FONT_UI, 15, 232, 427, "确定", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_round_rect(g, 166, 404, 132, 46, 14, ok_ready ? th->accent : RGB(51, 65, 85),
+                       ok_ready ? 240 : 180, ok_ready ? th->accent : th->txt_sub, ok_ready ? 255 : 90);
+        gfx_text_vcenter(g, FONT_UI, 15, 232, 427, "确定",
+                         ok_ready ? RGB(255, 255, 255) : th->txt_muted, 255, ALIGN_CENTER);
         gfx_hit_add(g, 166, 404, 132, 46, ACT_STK_OK, 0);
     } else if (nv->stk_cmd == 0x24 && nv->stk_item_cnt > 0) {
         /* SELECT_ITEM */
@@ -303,10 +341,18 @@ static void draw_stk_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, co
         gfx_text_vcenter(g, FONT_UI, 15, 160, 427, "取消", th->txt_main, 255, ALIGN_CENTER);
         gfx_hit_add(g, 22, 404, 276, 46, ACT_STK_CANCEL, 0);
     } else {
-        /* DISPLAY_TEXT / GET_INKEY */
-        int nl = utf8_wrap_lines(nv->stk_text, FONT_UI, 14, 276, wlines, 8);
+        /* Mode 1 (消息认证) or Mode 2 (一键认证): DISPLAY_TEXT / GET_INKEY */
+        int text_y = 74;
+        int max_lines = 10;
+        if (code_buf[0]) {
+            gfx_round_rect(g, 22, 62, 276, 56, 14, RGB(12, 28, 56), 240, RGB(255, 204, 0), 225);
+            gfx_text_vcenter(g, FONT_UI, 34, 160, 90, code_buf, RGB(255, 214, 10), 255, ALIGN_CENTER);
+            text_y = 136;
+            max_lines = 9;
+        }
+        int nl = utf8_wrap_lines(nv->stk_text, FONT_UI, 14, 276, wlines, max_lines);
         for (int i = 0; i < nl; i++)
-            gfx_text_vcenter(g, FONT_UI, 14, 22, 74 + i * 24, wlines[i], th->txt_main, 250, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 14, 22, text_y + i * 24, wlines[i], th->txt_main, 250, ALIGN_LEFT);
 
         gfx_round_rect(g, 22, 404, 132, 46, 14, RGB(51, 65, 85), 235, th->txt_sub, 90);
         gfx_text_vcenter(g, FONT_UI, 15, 88, 427, "取消", th->txt_main, 255, ALIGN_CENTER);
