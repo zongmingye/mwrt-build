@@ -1,0 +1,206 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-3.0-or-later
+// u60.iperf: RPCD ubus backend for U60 Pro LAN iPerf3 Speedtest
+
+import * as fs from 'fs';
+
+const RUNNER    = '/usr/sbin/u60-iperf-runner';
+const LIVE_FILE = '/tmp/u60-iperf-live.json';
+const HIST_FILE = '/tmp/u60-iperf-history.json';
+const SRV_PID   = '/tmp/u60-iperf-srv.pid';
+const SRV_PORT  = '/tmp/u60-iperf-srv.port';
+const CLI_PID   = '/tmp/u60-iperf-cli.pid';
+
+function parse_json(raw, fallback) {
+	if (type(raw) != 'string' || !length(trim(raw))) return fallback;
+	try { return json(raw); } catch (e) { return fallback; }
+}
+
+function read_json(path, fallback) {
+	let raw = fs.readfile(path);
+	return raw ? parse_json(raw, fallback) : fallback;
+}
+
+function sh_out(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let s = p.read('all') ?? '';
+	p.close();
+	return trim(s);
+}
+
+function pid_alive(pidfile) {
+	let raw = fs.readfile(pidfile);
+	if (!raw) return 0;
+	let pid = int(trim(raw));
+	if (pid <= 1) return 0;
+	if (!fs.stat('/proc/' + pid)) {
+		fs.unlink(pidfile);
+		return 0;
+	}
+	return pid;
+}
+
+function kill_tree(pidfile, pattern) {
+	let pid = pid_alive(pidfile);
+	if (pid > 1) {
+		system(sprintf('kill %d 2>/dev/null || true', pid));
+		fs.unlink(pidfile);
+	}
+	if (pattern) {
+		system(sprintf("pkill -f '%s' 2>/dev/null || true", pattern));
+	}
+}
+
+function get_lan_ip() {
+	let ip = sh_out("ip -4 -o addr show dev br-lan 2>/dev/null | awk '{split($4,a,\"/\"); print a[1]; exit}'");
+	if (!length(ip))
+		ip = sh_out("uci -q get network.lan.ipaddr 2>/dev/null");
+	return length(ip) ? ip : '192.168.0.1';
+}
+
+function get_lan_clients() {
+	let seen = {};
+	let list = [];
+	let leases = fs.readfile('/tmp/dhcp.leases') ?? '';
+	for (let line in split(leases, '\n')) {
+		let f = split(trim(line), /\s+/);
+		if (length(f) >= 4 && match(f[2], /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) {
+			seen[f[2]] = true;
+			push(list, {
+				ip: f[2],
+				mac: f[1],
+				name: (f[3] && f[3] != '*') ? f[3] : f[2]
+			});
+		}
+	}
+	let arp = fs.readfile('/proc/net/arp') ?? '';
+	for (let line in split(arp, '\n')) {
+		let f = split(trim(line), /\s+/);
+		if (length(f) >= 6 && match(f[0], /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) && f[2] != '0x0' && !seen[f[0]]) {
+			seen[f[0]] = true;
+			push(list, { ip: f[0], mac: f[3], name: f[0] });
+		}
+	}
+	return list;
+}
+
+const methods = {
+	status: {
+		args: {},
+		call: function() {
+			let ver = sh_out('iperf3 --version 2>/dev/null | head -n 1');
+			let srv_pid = pid_alive(SRV_PID);
+			let cli_pid = pid_alive(CLI_PID);
+			let port = int(trim(fs.readfile(SRV_PORT) ?? '5201'));
+			if (port < 1024 || port > 65535) port = 5201;
+
+			let live = read_json(LIVE_FILE, {
+				active: false, mode: 'idle', direction: 'idle', phase: '',
+				peer_ip: '', protocol: 'TCP', streams: 0, duration: 0, elapsed_s: 0,
+				up_mbps: 0, down_mbps: 0, up_peak: 0, down_peak: 0, retrans: 0, error: ''
+			});
+			if (live.mode == 'client' && !cli_pid && live.active) live.active = false;
+			if (live.mode == 'server' && !srv_pid && live.active) live.active = false;
+
+			return {
+				installed: length(ver) > 0,
+				version: ver,
+				lan_ip: get_lan_ip(),
+				server_running: srv_pid > 0,
+				server_pid: srv_pid,
+				server_port: port,
+				client_running: cli_pid > 0,
+				clients: get_lan_clients(),
+				live: live,
+				history: read_json(HIST_FILE, [])
+			};
+		}
+	},
+
+	server_start: {
+		args: { port: 32 },
+		call: function(args) {
+			let port = int(args.port ?? 5201);
+			if (port < 1024 || port > 65535)
+				return { ok: false, error: '端口范围需在 1024 - 65535 之间' };
+			kill_tree(SRV_PID, 'iperf3 -s');
+			fs.writefile(SRV_PORT, '' + port + '\n');
+			system(sprintf('(%s server %d >/dev/null 2>&1 </dev/null &)', RUNNER, port));
+			return { ok: true, port: port };
+		}
+	},
+
+	server_stop: {
+		args: {},
+		call: function() {
+			kill_tree(SRV_PID, 'iperf3 -s');
+			let live = read_json(LIVE_FILE, {});
+			if (live.mode == 'server') {
+				live.active = false;
+				fs.writefile(LIVE_FILE, sprintf('%J', live));
+			}
+			return { ok: true };
+		}
+	},
+
+	client_start: {
+		args: { target: '', port: 32, duration: 32, parallel: 32, mode: '' },
+		call: function(args) {
+			let target = trim('' + (args.target ?? ''));
+			if (!length(target) || !match(target, /^[0-9a-zA-Z.:_-]+$/))
+				return { ok: false, error: '请输入有效的目标终端 IP 地址' };
+			let port = int(args.port ?? 5201);
+			let duration = int(args.duration ?? 8);
+			let parallel = int(args.parallel ?? 4);
+			let mode = '' + (args.mode ?? 'both');
+			if (index(['both', 'download', 'upload', 'bidir'], mode) < 0) mode = 'both';
+			if (port < 1 || port > 65535) port = 5201;
+			if (duration < 2 || duration > 60) duration = 8;
+			if (parallel < 1 || parallel > 16) parallel = 4;
+
+			kill_tree(CLI_PID, 'iperf3 -c');
+			system(sprintf("(%s client '%s' %d %d %d '%s' >/dev/null 2>&1 </dev/null &)",
+				RUNNER, target, port, duration, parallel, mode));
+			return { ok: true };
+		}
+	},
+
+	client_stop: {
+		args: {},
+		call: function() {
+			kill_tree(CLI_PID, 'iperf3 -c');
+			let live = read_json(LIVE_FILE, {});
+			if (live.mode == 'client') {
+				live.active = false;
+				live.phase = 'stopped';
+				fs.writefile(LIVE_FILE, sprintf('%J', live));
+			}
+			return { ok: true };
+		}
+	},
+
+	clear_history: {
+		args: {},
+		call: function() {
+			fs.writefile(HIST_FILE, '[]');
+			return { ok: true };
+		}
+	}
+};
+
+if (ARGV[0] == 'list') {
+	let out = {};
+	for (let k, v in methods) out[k] = v.args;
+	print(sprintf('%J\n', out));
+} else if (ARGV[0] == 'call') {
+	let fn = methods[ARGV[1]];
+	if (!fn) {
+		print('{"error":"unknown method"}\n');
+		exit(1);
+	}
+	let raw = fs.stdin.read('all') ?? '';
+	let args = parse_json(raw, {});
+	let res = fn.call(args);
+	print(sprintf('%J\n', res));
+}
