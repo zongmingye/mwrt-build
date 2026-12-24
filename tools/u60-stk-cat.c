@@ -426,29 +426,29 @@ static int qmi_send_req(qmi_cat_t *m, uint16_t msg_id, const uint8_t *payload, s
 static int qmi_cat_register_events(qmi_cat_t *m, uint32_t mask, uint8_t slot_mask) {
     uint8_t req[32];
     size_t pos = 0;
-    /* TLV 0x10: Event Report Mask (uint32) */
+    /* TLV 0x10: Raw Event Report Mask (uint32) */
     req[pos++] = 0x10; put16(req + pos, 4); pos += 2;
     put32(req + pos, mask); pos += 4;
     if (slot_mask) {
-        /* TLV 0x11: Slot Mask (uint8) */
-        req[pos++] = 0x11; put16(req + pos, 1); pos += 2;
+        /* TLV 0x12: Slot Mask (uint8: bit0=Slot1, bit1=Slot2) */
+        req[pos++] = 0x12; put16(req + pos, 1); pos += 2;
         req[pos++] = slot_mask;
     }
     uint8_t resp[256];
     size_t rlen = 0;
     int rc = qmi_send_req(m, QMI_CAT_SET_EVENT_REPORT, req, pos, resp, sizeof(resp), &rlen);
     if (rc == 0 && g_verbose) {
-        uint32_t reg_mask = 0;
+        uint32_t err_mask = 0;
         const uint8_t *q = resp;
         size_t rem = rlen;
         while (rem >= 3) {
             uint8_t t = q[0]; uint16_t l = le16(q + 1);
             if (3u + l > rem) break;
-            if (t == 0x10 && l == 4) reg_mask = le32(q + 3);
+            if (t == 0x10 && l == 4) err_mask = le32(q + 3);
             q += 3 + l; rem -= 3 + l;
         }
-        fprintf(stderr, "[u60-stk-cat] SET_EVENT_REPORT OK (requested=0x%08x, registered=0x%08x, slot_mask=0x%02x)\n",
-                mask, reg_mask, slot_mask);
+        fprintf(stderr, "[u60-stk-cat] SET_EVENT_REPORT OK (requested=0x%08x, err_mask=0x%08x, slot_mask=0x%02x)\n",
+                mask, err_mask, slot_mask);
     }
     return rc;
 }
@@ -726,7 +726,7 @@ int main(int argc, char **argv) {
     }
 
     if (cur.active) qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
-    qmi_cat_register_events(&cat, 0, 0x03);
+    qmi_cat_register_events(&cat, 0, 0);
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
     unlink(STK_SOCK_PATH);
