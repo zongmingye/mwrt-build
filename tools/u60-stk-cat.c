@@ -213,7 +213,9 @@ typedef struct {
     bool     digits_only;
     bool     ucs2_input;
     bool     hide_input;
+    bool     packed_input;
     bool     yes_no;
+    bool     immediate_resp;
     char     text[512];
     int      item_count;
     uint8_t  item_ids[16];
@@ -275,6 +277,8 @@ static bool parse_proactive_cmd(const uint8_t *raw, size_t raw_len, uint32_t ref
             int idx = out->item_count++;
             out->item_ids[idx] = v[0];
             decode_stk_text(v + 1, tlen - 1, false, out->item_labels[idx], sizeof(out->item_labels[idx]));
+        } else if (tag == 0x2B) { /* Immediate Response */
+            out->immediate_resp = true;
         }
 
         size_t adv = 1 + thdr + tlen;
@@ -283,9 +287,10 @@ static bool parse_proactive_cmd(const uint8_t *raw, size_t raw_len, uint32_t ref
     }
 
     if (out->cmd_type == STK_CMD_GET_INPUT) {
-        out->digits_only = !(out->cmd_qual & 0x01);
-        out->ucs2_input  = !!(out->cmd_qual & 0x02);
-        out->hide_input  = !!(out->cmd_qual & 0x04);
+        out->digits_only  = !(out->cmd_qual & 0x01);
+        out->ucs2_input   = !!(out->cmd_qual & 0x02);
+        out->hide_input   = !!(out->cmd_qual & 0x04);
+        out->packed_input = !!(out->cmd_qual & 0x08);
     } else if (out->cmd_type == STK_CMD_GET_INKEY) {
         out->digits_only = !(out->cmd_qual & 0x01);
         out->ucs2_input  = !!(out->cmd_qual & 0x02);
@@ -359,6 +364,26 @@ static size_t build_tr(const stk_prompt_t *p, uint8_t result, const char *input,
                         tr[pos++] = 0x00;
                         tr[pos++] = (uint8_t)input[i];
                     }
+                }
+            } else if (p->packed_input) {
+                /* 3GPP TS 31.111 / TS 23.038 GSM 7-bit packed format (DCS=0x00) */
+                size_t packed_len = (in_len * 7 + 7) / 8;
+                if (pos + 4 + packed_len <= cap && packed_len + 1 < 128) {
+                    tr[pos++] = 0x8D;
+                    tr[pos++] = (uint8_t)(packed_len + 1);
+                    tr[pos++] = 0x00; /* GSM 7-bit packed */
+                    uint8_t *dst = tr + pos;
+                    memset(dst, 0, packed_len);
+                    for (size_t i = 0; i < in_len; i++) {
+                        uint8_t septet = (uint8_t)input[i] & 0x7F;
+                        size_t bit_pos = i * 7;
+                        size_t bi = bit_pos / 8;
+                        size_t bo = bit_pos % 8;
+                        dst[bi] |= (uint8_t)(septet << bo);
+                        if (bo > 1 && bi + 1 < packed_len)
+                            dst[bi + 1] |= (uint8_t)(septet >> (8 - bo));
+                    }
+                    pos += packed_len;
                 }
             } else {
                 if (pos + 4 + in_len <= cap && in_len + 1 < 128) {
@@ -657,12 +682,13 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
 
 int main(int argc, char **argv) {
     int auto_menu_id = 0;
-    bool test_pin = false;
+    int test_mode = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) g_verbose = true;
         else if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) { g_interactive = true; g_verbose = true; }
         else if (!strcmp(argv[i], "--menu") && i + 1 < argc) { auto_menu_id = atoi(argv[++i]); g_verbose = true; }
-        else if (!strcmp(argv[i], "--test-pin")) { test_pin = true; g_verbose = true; }
+        else if (!strcmp(argv[i], "--test-pin")) { test_mode = 4; g_verbose = true; }
+        else if (!strcmp(argv[i], "--test-mode") && i + 1 < argc) { test_mode = atoi(argv[++i]); g_verbose = true; }
     }
 
     signal(SIGINT, on_sig);
@@ -707,17 +733,38 @@ int main(int argc, char **argv) {
     int cli_fd = -1;
     stk_prompt_t cur = {0};
 
-    if (test_pin) {
+    if (test_mode >= 1 && test_mode <= 4) {
         cur.active = true;
         cur.uim_ref_id = 0xdeadbeef;
         cur.slot = 1;
-        cur.cmd_type = STK_CMD_GET_INPUT;
-        cur.min_len = 4;
-        cur.max_len = 8;
-        cur.digits_only = true;
-        cur.hide_input = true;
         cur.deadline_ms = now_ms() + 55000;
-        snprintf(cur.text, sizeof(cur.text), "中国移动 SIM 快捷确认：您正在登录统一认证，请输入 6 位确认口令");
+        if (test_mode == 1) {
+            /* Mode 1: 消息认证 (DISPLAY_TEXT with verification code) */
+            cur.cmd_type = STK_CMD_DISPLAY_TEXT;
+            cur.cmd_qual = 0x81;
+            snprintf(cur.text, sizeof(cur.text), "【验证码】尊敬的用户，您的移动办公登录验证码为706238。");
+        } else if (test_mode == 2) {
+            /* Mode 2: 一键认证 (DISPLAY_TEXT one-tap confirm) */
+            cur.cmd_type = STK_CMD_DISPLAY_TEXT;
+            cur.cmd_qual = 0x81;
+            snprintf(cur.text, sizeof(cur.text), "您好！您正在通过“SIM快捷”功能登录中移网大学习平台，请确认是否继续登录操作。");
+        } else if (test_mode == 3) {
+            /* Mode 3: 动态口令认证 (GET_INPUT with embedded dynamic code) */
+            cur.cmd_type = STK_CMD_GET_INPUT;
+            cur.min_len = 6;
+            cur.max_len = 8;
+            cur.digits_only = true;
+            cur.hide_input = false;
+            snprintf(cur.text, sizeof(cur.text), "【验证码：443984】尊敬的用户，您正在使用验证码登录系统，请在输入框中填写验证码，点击“确定”进行登录。");
+        } else {
+            /* Mode 4: 固定口令认证 (GET_INPUT masked 6-8 digit preset password) */
+            cur.cmd_type = STK_CMD_GET_INPUT;
+            cur.min_len = 6;
+            cur.max_len = 8;
+            cur.digits_only = true;
+            cur.hide_input = true;
+            snprintf(cur.text, sizeof(cur.text), "您好！您正在通过手机登录的方式进行登录139邮箱，请确认是否继续进行登录操作。");
+        }
         (void)system("kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true");
     }
 
@@ -820,6 +867,11 @@ int main(int argc, char **argv) {
                                     qmi_cat_select_menu(&cat, next.slot, (uint8_t)id);
                                 }
                                 continue;
+                            }
+                            if (next.cmd_type == STK_CMD_DISPLAY_TEXT && next.immediate_resp) {
+                                /* 3GPP TS 31.111 Immediate Response: reply TR OK immediately, keep text on screen */
+                                qmi_cat_send_tr(&cat, &next, STK_RES_OK, NULL, 0);
+                                next.uim_ref_id = 0xdeadbeef;
                             }
                             cur = next;
                             if (cli_fd >= 0) {
