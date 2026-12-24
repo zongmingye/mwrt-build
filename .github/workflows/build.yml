@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - name: Checkout this repo (device firmware + manifest)
+      - name: Checkout this repo (device firmware + manifest + tools)
         uses: actions/checkout@v4
         with:
           path: self
@@ -71,15 +71,15 @@ jobs:
           cd ..
           cp -a fwtmp/fw fwtmp/fw_raw src/kernel-7.3.9/
           rm -rf fwtmp
-      - name: Customize firmware (OpenClash/Mihomo, tcpdump, sngrep, kernel ZRAM)
+      - name: Customize firmware (OpenClash, latest Mihomo, tcpdump-full + u60-ims-tap, kernel ZRAM)
         run: |
           cd src
-          # 1. Clone vernesong/OpenClash (luci-app-openclash) during OpenWrt prep, matching openwrt-Mu5250
+          # 1. Patch build-from-source.sh to clone vernesong/OpenClash and cross-compile u60-ims-tap with OpenWrt musl toolchain
           python3 - <<'PY'
           p = 'scripts/build-from-source.sh'
           s = open(p).read()
-          anchor = '    if [ ! -d package/luci-theme-argon ]; then\n        git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon\n    fi'
-          inject = anchor + '''
+          anchor1 = '    if [ ! -d package/luci-theme-argon ]; then\n        git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon\n    fi'
+          inject1 = anchor1 + '''
               if [ ! -d package/openclash/luci-app-openclash ] && [ ! -d package/luci-app-openclash ]; then
                   if git clone --depth 1 --filter=blob:none --sparse https://github.com/vernesong/OpenClash.git package/openclash; then
                       git -C package/openclash sparse-checkout set luci-app-openclash
@@ -88,22 +88,32 @@ jobs:
                       git clone --depth 1 https://github.com/vernesong/OpenClash.git package/openclash
                   fi
               fi'''
-          assert anchor in s, 'luci-theme-argon anchor not found in build-from-source.sh'
-          s = s.replace(anchor, inject, 1)
+          assert anchor1 in s, 'luci-theme-argon anchor not found in build-from-source.sh'
+          s = s.replace(anchor1, inject1, 1)
+
+          anchor2 = 'python3 "$REPO_ROOT/scripts/package-mwrt-installer.py"'
+          inject2 = '''mkdir -p "$REPO_ROOT/rootfs-overlay/usr/bin"
+          "$CC" -O2 -Wall -Wextra -Wl,-rpath,/proc/1/root/usr/lib:/proc/1/root/lib \\
+              "$REPO_ROOT/../self/tools/u60-ims-tap.c" -ldl -o "$REPO_ROOT/rootfs-overlay/usr/bin/u60-ims-tap"
+          "$STRIP" "$REPO_ROOT/rootfs-overlay/usr/bin/u60-ims-tap"
+          chmod 0755 "$REPO_ROOT/rootfs-overlay/usr/bin/u60-ims-tap"
+          ''' + anchor2
+          assert anchor2 in s, 'package-mwrt-installer.py anchor not found in build-from-source.sh'
+          s = s.replace(anchor2, inject2, 1)
           open(p, 'w').write(s)
           PY
 
-          # 2. Enable luci-app-openclash, tcpdump, sngrep in OpenWrt config
+          # 2. Enable luci-app-openclash and tcpdump in OpenWrt config (no sngrep)
           sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d' configs/u60-b31-stage5.config
           cat >> configs/u60-b31-stage5.config <<'CFG'
           CONFIG_PACKAGE_luci-app-openclash=y
           CONFIG_PACKAGE_tcpdump=y
-          CONFIG_PACKAGE_sngrep=y
           CFG
 
-          # 3. Bundle official mihomo (linux-arm64) binary + OpenClash symlinks into rootfs-overlay
+          # 3. Download latest official MetaCubeX/mihomo (linux-arm64) + OpenClash symlinks
           mkdir -p build/cache/dl rootfs-overlay/usr/bin rootfs-overlay/etc/openclash/core
-          MIHOMO_VER="v1.19.34"
+          MIHOMO_VER=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])" 2>/dev/null || echo "v1.19.35")
+          echo "Bundling Mihomo version: $MIHOMO_VER"
           MIHOMO_GZ="build/cache/dl/mihomo-linux-arm64-${MIHOMO_VER}.gz"
           if [ ! -s "$MIHOMO_GZ" ]; then
             curl --fail --location --silent --show-error --retry 3 \
@@ -115,7 +125,52 @@ jobs:
           ln -snf /usr/bin/mihomo rootfs-overlay/etc/openclash/core/clash_meta
           ln -snf /etc/openclash/core/clash_meta rootfs-overlay/etc/openclash/clash
 
-          # 4. Enable ZRAM in Linux 7.3.9 config so u60-perf-tune.sh 256MB ZRAM works
+          # 4. Install built-in tcpdump-full wrapper (auto-disables IPAv6.0/WDI3 offload + starts u60-ims-tap DIAG 0x156E)
+          cat > rootfs-overlay/usr/bin/tcpdump-full <<'EOF'
+          #!/bin/sh
+          WAS_ON=0
+          WE_STARTED_TAP=0
+          TAP_PID=""
+
+          if [ ! -f /data/openwrt-custom/state/ipa-accel.disabled ]; then
+              WAS_ON=1
+              echo "[tcpdump-full] Temporarily disabling IPAv6.0/WDI3 hardware offload..." >&2
+              u60-ipa-accel disable >/dev/null 2>&1 || true
+          fi
+
+          if [ -x /usr/bin/u60-ims-tap ]; then
+              if ! pgrep -x u60-ims-tap >/dev/null 2>&1; then
+                  if ! pgrep -f diag-router >/dev/null 2>&1; then
+                      /proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib \
+                          /proc/1/root/usr/bin/diag-router >/dev/null 2>&1 &
+                      sleep 1
+                  fi
+                  LD_LIBRARY_PATH=/proc/1/root/usr/lib:/proc/1/root/lib /usr/bin/u60-ims-tap >/dev/null 2>&1 &
+                  TAP_PID=$!
+                  WE_STARTED_TAP=1
+              fi
+              echo "[tcpdump-full] Cellular VoNR/VoLTE IMS SIP tap (DIAG 0x156E) active on 127.0.0.10:5060 <-> 127.0.0.20:5060" >&2
+          fi
+
+          cleanup() {
+              if [ "$WE_STARTED_TAP" = "1" ] && [ -n "$TAP_PID" ]; then
+                  kill -TERM "$TAP_PID" 2>/dev/null || true
+                  wait "$TAP_PID" 2>/dev/null || true
+              fi
+              if [ "$WAS_ON" = "1" ]; then
+                  echo "[tcpdump-full] Restoring IPAv6.0/WDI3 hardware offload..." >&2
+                  u60-ipa-accel enable >/dev/null 2>&1 || true
+              fi
+          }
+          trap cleanup EXIT INT TERM
+
+          exec_rc=0
+          /usr/bin/tcpdump -s 0 "$@" || exec_rc=$?
+          exit $exec_rc
+          EOF
+          chmod 0755 rootfs-overlay/usr/bin/tcpdump-full
+
+          # 5. Enable ZRAM in Linux 7.3.9 config so u60-perf-tune.sh 256MB ZRAM works
           sed -i '/CONFIG_ZRAM/d; /CONFIG_ZSMALLOC/d; /CONFIG_CRYPTO_ZSTD/d; /CONFIG_CRYPTO_LZ4/d' kernel-7.3.9/kernel-7.3.9-u60pro.config
           cat >> kernel-7.3.9/kernel-7.3.9-u60pro.config <<'KCFG'
           CONFIG_ZSMALLOC=y
@@ -129,10 +184,11 @@ jobs:
         run: |
           cd src
           grep -q "B31" scripts/package-mwrt-installer.py || grep -rq "B31" scripts kernel-7.3.9 || { echo "B31 stock check not found in installer sources"; exit 1; }
-          for f in scripts/build-from-source.sh kernel-7.3.9/build_kernel_7_3_9.sh kernel-7.3.9/kernel-7.3.9-u60pro.config kernel-7.3.9/sdx75-zte-mu5250.dts kernel-7.3.9/keys/vble-qti.key rootfs-overlay/usr/bin/mihomo; do
+          for f in scripts/build-from-source.sh kernel-7.3.9/build_kernel_7_3_9.sh kernel-7.3.9/kernel-7.3.9-u60pro.config kernel-7.3.9/sdx75-zte-mu5250.dts kernel-7.3.9/keys/vble-qti.key rootfs-overlay/usr/bin/mihomo rootfs-overlay/usr/bin/tcpdump-full ../self/tools/u60-ims-tap.c; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
           bash -n scripts/build-from-source.sh
+          sh -n rootfs-overlay/usr/bin/tcpdump-full
       - name: Build (README step 3)
         run: |
           cd src
@@ -150,8 +206,9 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/usr/bin/mihomo$' || { echo "missing mihomo in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/init.d/openclash$' || { echo "missing openclash in installer"; exit 1; }
           echo "$LIST" | grep -Eq '^rootfs/usr/(s?bin)/tcpdump$' || { echo "missing tcpdump in installer"; exit 1; }
-          echo "$LIST" | grep -Eq '^rootfs/usr/(s?bin)/sngrep$' || { echo "missing sngrep in installer"; exit 1; }
-          echo "[OK] Verified built-in mihomo, luci-app-openclash, tcpdump, and sngrep in installer!"
+          echo "$LIST" | grep -q '^rootfs/usr/bin/tcpdump-full$' || { echo "missing tcpdump-full in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/bin/u60-ims-tap$' || { echo "missing u60-ims-tap in installer"; exit 1; }
+          echo "[OK] Verified built-in mihomo, luci-app-openclash, tcpdump, tcpdump-full, and u60-ims-tap in installer!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
           cd src
