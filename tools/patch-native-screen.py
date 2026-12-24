@@ -182,11 +182,10 @@ s = s.replace(draw_anchor, """static void draw_sms_popup_modal(gfx_ctx_t *g, con
 
     int text_y = 126;
     if (code[0]) {
-        gfx_round_rect(g, 24, 122, 272, 42, 12, RGB(15, 36, 68), 230, th->accent, 210);
-        char cbuf[48];
-        snprintf(cbuf, sizeof(cbuf), "验证码  %s", code);
-        gfx_text_vcenter(g, FONT_UI, 20, 160, 143, cbuf, RGB(255, 255, 255), 255, ALIGN_CENTER);
-        text_y = 176;
+        gfx_round_rect(g, 22, 120, 276, 48, 14, RGB(12, 28, 56), 240, RGB(255, 204, 0), 220);
+        gfx_text_vcenter(g, FONT_UI, 14, 38, 144, "验证码", RGB(186, 230, 253), 245, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 26, 282, 144, code, RGB(255, 214, 10), 255, ALIGN_RIGHT);
+        text_y = 180;
     }
 
     char wlines[10][128];
