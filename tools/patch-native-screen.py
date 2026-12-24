@@ -37,6 +37,12 @@ s = s[:m_act.start(2)] + """
     ACT_STK_ITEM,
     ACT_SMS_POPUP_CLOSE,
     ACT_SMS_POPUP_OPEN,
+    ACT_SMS_POPUP_DEL,
+    ACT_SMS_BATCH_TOGGLE,
+    ACT_SMS_BATCH_ITEM,
+    ACT_SMS_BATCH_SELALL,
+    ACT_SMS_BATCH_DEL,
+    ACT_SMS_BATCH_DELALL,
     ACT_DIAL_CHAR,
     ACT_DIAL_DEL,
     ACT_DIAL_CLR,
@@ -112,6 +118,31 @@ static void voice_dial_async(const char *num)
 
 static int  g_call_dtmf_open = 0;
 static char g_call_dtmf_buf[24] = "";
+
+static int      g_sms_batch_mode = 0;
+static uint64_t g_sms_sel_mask = 0;
+static uint32_t g_sms_delall_confirm_until = 0;
+static uint32_t g_sms_refresh_at = 0;
+
+static void sms_delete_ids_async(const char *ids)
+{
+    if (!ids || !*ids) return;
+    /* Sanitize: allow only [a-z0-9:,] or "all" */
+    char clean[512];
+    size_t j = 0;
+    for (size_t i = 0; ids[i] && j + 1 < sizeof(clean); i++) {
+        char c = ids[i];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == ':' || c == ',')
+            clean[j++] = c;
+    }
+    clean[j] = '\\0';
+    if (!clean[0]) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/u60-ctl", "u60-ctl", "sms-delete", clean, (char *)NULL);
+        _exit(127);
+    }
+}
 
 static void voice_dtmf_async(char digit)
 {
@@ -289,14 +320,18 @@ static void draw_sms_popup_modal(gfx_ctx_t *g, const u60_state_t *s, const ui_na
         gfx_text_vcenter(g, FONT_UI, 13, 26, text_y + i * 22, wlines[i], th->txt_main, 240, ALIGN_LEFT);
     }
 
-    /* Bottom buttons: 关闭 / 查看全部 */
-    gfx_round_rect(g, 24, 368, 128, 42, 14, RGB(30, 41, 59), 235, th->txt_sub, 90);
-    gfx_text_vcenter(g, FONT_UI, 14, 88, 389, "关闭", th->txt_main, 255, ALIGN_CENTER);
-    gfx_hit_add(g, 24, 368, 128, 42, ACT_SMS_POPUP_CLOSE, 0);
+    /* Bottom buttons: 关闭 / 删除 / 查看全部 */
+    gfx_round_rect(g, 20, 368, 82, 42, 14, RGB(30, 41, 59), 235, th->txt_sub, 90);
+    gfx_text_vcenter(g, FONT_UI, 14, 61, 389, "关闭", th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 20, 368, 82, 42, ACT_SMS_POPUP_CLOSE, 0);
 
-    gfx_round_rect(g, 168, 368, 128, 42, 14, th->accent, 235, th->accent, 255);
-    gfx_text_vcenter(g, FONT_UI, 14, 232, 389, "查看全部", RGB(255, 255, 255), 255, ALIGN_CENTER);
-    gfx_hit_add(g, 168, 368, 128, 42, ACT_SMS_POPUP_OPEN, 0);
+    gfx_round_rect(g, 110, 368, 82, 42, 14, RGB(220, 38, 38), 235, RGB(255, 255, 255), 45);
+    gfx_text_vcenter(g, FONT_UI, 14, 151, 389, "删除", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    gfx_hit_add(g, 110, 368, 82, 42, ACT_SMS_POPUP_DEL, 0);
+
+    gfx_round_rect(g, 200, 368, 100, 42, 14, th->accent, 235, th->accent, 255);
+    gfx_text_vcenter(g, FONT_UI, 14, 250, 389, "查看全部", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    gfx_hit_add(g, 200, 368, 100, 42, ACT_SMS_POPUP_OPEN, 0);
 }
 
 static void draw_stk_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, const gfx_theme_t *th)
@@ -524,6 +559,73 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         nv->subpage = SUB_SMS;
         nv->scroll_y = 0;
         break;
+    case ACT_SMS_POPUP_DEL:
+        nv->sms_popup_open = 0;
+        if (s->sms_n > 0 && s->sms[0].id[0]) {
+            sms_delete_ids_async(s->sms[0].id);
+            g_sms_refresh_at = now_ms + 1600;
+            show_toast(nv, "正在删除该短信...", now_ms);
+        } else {
+            show_toast(nv, "未找到可删除的短信 ID", now_ms);
+        }
+        break;
+    case ACT_SMS_BATCH_TOGGLE:
+        g_sms_batch_mode = !g_sms_batch_mode;
+        g_sms_sel_mask = 0;
+        g_sms_delall_confirm_until = 0;
+        break;
+    case ACT_SMS_BATCH_ITEM:
+        if (param >= 0 && param < 64) {
+            g_sms_sel_mask ^= (1ULL << param);
+        }
+        break;
+    case ACT_SMS_BATCH_SELALL: {
+        int lim = s->sms_n > 64 ? 64 : s->sms_n;
+        uint64_t full = (lim >= 64) ? ~0ULL : ((1ULL << lim) - 1ULL);
+        g_sms_sel_mask = (g_sms_sel_mask == full) ? 0ULL : full;
+        break;
+    }
+    case ACT_SMS_BATCH_DEL: {
+        char ids[512] = "";
+        int cnt = 0;
+        int lim = s->sms_n > 64 ? 64 : s->sms_n;
+        for (int i = 0; i < lim; i++) {
+            if ((g_sms_sel_mask & (1ULL << i)) && s->sms[i].id[0]) {
+                if (ids[0] && strlen(ids) + 1 < sizeof(ids)) strcat(ids, ",");
+                if (strlen(ids) + strlen(s->sms[i].id) + 1 < sizeof(ids)) {
+                    strcat(ids, s->sms[i].id);
+                    cnt++;
+                }
+            }
+        }
+        if (cnt == 0) {
+            show_toast(nv, "请先勾选要删除的短信", now_ms);
+        } else {
+            sms_delete_ids_async(ids);
+            g_sms_sel_mask = 0;
+            g_sms_batch_mode = 0;
+            g_sms_refresh_at = now_ms + 1800;
+            char tmsg[48];
+            snprintf(tmsg, sizeof(tmsg), "正在删除 %d 条短信...", cnt);
+            show_toast(nv, tmsg, now_ms);
+        }
+        break;
+    }
+    case ACT_SMS_BATCH_DELALL:
+        if (s->sms_n == 0) {
+            show_toast(nv, "收件箱已为空", now_ms);
+        } else if (g_sms_delall_confirm_until && ms_before(now_ms, g_sms_delall_confirm_until)) {
+            sms_delete_ids_async("all");
+            g_sms_sel_mask = 0;
+            g_sms_batch_mode = 0;
+            g_sms_delall_confirm_until = 0;
+            g_sms_refresh_at = now_ms + 2200;
+            show_toast(nv, "正在清空全部短信...", now_ms);
+        } else {
+            g_sms_delall_confirm_until = now_ms + 3500;
+            show_toast(nv, "请再点一次「清空全部」确认", now_ms);
+        }
+        break;
     case ACT_STK_DIGIT: {
         int plen = (int)strlen(nv->stk_pin);
         if (plen < nv->stk_max && plen < (int)sizeof(nv->stk_pin) - 1) {
@@ -634,7 +736,86 @@ s = s.replace(vlog_anchor, """    /* Quick Dialpad Launch Card + USB Headset Sta
 
     /* Section 1: Voicemail Recordings */""", 1)
 
-# 6c. Wire SUB_DIALER title & draw dispatch
+# 6c. Wire SUB_DIALER title & draw dispatch + SUB_SMS Batch Delete header & list UI
+sms_hdr_anchor = '''    case SUB_SMS:
+        title = "短信收件箱";
+        if (count_unread_sms(s, nv) > 0) {
+            rtag = "全部已读";
+            ract = ACT_SMS_READ_ALL;
+        }
+        break;'''
+assert sms_hdr_anchor in s, "missing SUB_SMS header anchor"
+s = s.replace(sms_hdr_anchor, '''    case SUB_SMS:
+        title = g_sms_batch_mode ? "批量删除短信" : "短信收件箱";
+        if (s->sms_n > 0) {
+            rtag = g_sms_batch_mode ? "完成" : "批量删除";
+            ract = ACT_SMS_BATCH_TOGGLE;
+        }
+        break;''', 1)
+
+sms_list_anchor = '''    for (int i = 0; i < count; i++) {
+        const u60_sms_t *m = &list[i];
+        int unread = !is_sms_read(nv, m);
+        int card_h = 68;
+
+        gfx_glass_card(g, 10, y, 300, card_h, 14, unread);
+        gfx_hit_add(g, 10, y, 300, card_h, ACT_SMS_OPEN, i);
+
+        int lx = 22;
+        if (unread) {
+            gfx_disc(g, 20.0f, (float)(y + 21), 4.0f, RGB(10, 132, 255), 255);
+            lx = 31;
+        }'''
+assert sms_list_anchor in s, "missing draw_sub_sms list anchor"
+s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
+        int sel_cnt = 0;
+        int lim = count > 64 ? 64 : count;
+        for (int k = 0; k < lim; k++)
+            if (g_sms_sel_mask & (1ULL << k)) sel_cnt++;
+
+        /* Batch Action Bar: 全选 | 删除所选(N) | 清空全部 */
+        gfx_round_rect(g, 10, y, 76, 36, 12, RGB(51, 65, 85), 235, th->txt_sub, 95);
+        gfx_text_vcenter(g, FONT_UI, 12, 48, y + 18, (sel_cnt == lim && lim > 0) ? "取消全选" : "全选",
+                         th->txt_main, 255, ALIGN_CENTER);
+        gfx_hit_add(g, 10, y, 76, 36, ACT_SMS_BATCH_SELALL, 0);
+
+        char del_lbl[28];
+        snprintf(del_lbl, sizeof(del_lbl), "删除(%d)", sel_cnt);
+        gfx_round_rect(g, 94, y, 114, 36, 12,
+                       sel_cnt > 0 ? RGB(220, 38, 38) : RGB(51, 65, 85),
+                       sel_cnt > 0 ? 240 : 175, RGB(255, 255, 255), sel_cnt > 0 ? 45 : 25);
+        gfx_text_vcenter(g, FONT_UI, 13, 151, y + 18, del_lbl,
+                         sel_cnt > 0 ? RGB(255, 255, 255) : th->txt_muted, 255, ALIGN_CENTER);
+        gfx_hit_add(g, 94, y, 114, 36, ACT_SMS_BATCH_DEL, 0);
+
+        gfx_round_rect(g, 216, y, 94, 36, 12, RGB(127, 29, 29), 220, RGB(248, 113, 113), 130);
+        gfx_text_vcenter(g, FONT_UI, 12, 263, y + 18, "清空全部", RGB(254, 202, 202), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 216, y, 94, 36, ACT_SMS_BATCH_DELALL, 0);
+        y += 44;
+    }
+
+    for (int i = 0; i < count; i++) {
+        const u60_sms_t *m = &list[i];
+        int unread = !is_sms_read(nv, m);
+        int checked = (g_sms_batch_mode && i < 64 && (g_sms_sel_mask & (1ULL << i)));
+        int card_h = 68;
+
+        gfx_glass_card(g, 10, y, 300, card_h, 14, g_sms_batch_mode ? checked : unread);
+        gfx_hit_add(g, 10, y, 300, card_h, g_sms_batch_mode ? ACT_SMS_BATCH_ITEM : ACT_SMS_OPEN, i);
+
+        int lx = 22;
+        if (g_sms_batch_mode) {
+            gfx_round_rect(g, 18, y + 23, 22, 22, 11,
+                           checked ? RGB(220, 38, 38) : RGB(15, 23, 42), 235,
+                           checked ? RGB(248, 113, 113) : th->txt_sub, 180);
+            if (checked)
+                gfx_text_vcenter(g, FONT_UI, 13, 29, y + 34, "✓", RGB(255, 255, 255), 255, ALIGN_CENTER);
+            lx = 48;
+        } else if (unread) {
+            gfx_disc(g, 20.0f, (float)(y + 21), 4.0f, RGB(10, 132, 255), 255);
+            lx = 31;
+        }''', 1)
+
 title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
 assert title_anchor in s, "missing SUB_BARK title anchor"
 s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
@@ -797,6 +978,15 @@ s = s.replace(poll_anchor, """        stk_try_connect();
         }
         if (nv.sms_popup_open && !ms_before(now, nv.sms_popup_until)) {
             nv.sms_popup_open = 0;
+            dirty = 1;
+        }
+        if (nv.subpage != SUB_SMS && g_sms_batch_mode) {
+            g_sms_batch_mode = 0;
+            g_sms_sel_mask = 0;
+        }
+        if (g_sms_refresh_at && !ms_before(now, g_sms_refresh_at)) {
+            g_sms_refresh_at = 0;
+            state_request_sms_refresh();
             dirty = 1;
         }
 
