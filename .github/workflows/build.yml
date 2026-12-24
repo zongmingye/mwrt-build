@@ -92,16 +92,40 @@ jobs:
           s = s.replace(anchor1, inject1, 1)
 
           anchor2 = 'python3 "$REPO_ROOT/scripts/package-mwrt-installer.py"'
-          inject2 = '''mkdir -p "$REPO_ROOT/rootfs-overlay/usr/bin"
+          inject2 = '''mkdir -p "$REPO_ROOT/rootfs-overlay/usr/bin" "$REPO_ROOT/rootfs-overlay/usr/sbin" "$REPO_ROOT/rootfs-overlay/etc/init.d"
           "$CC" -O2 -Wall -Wextra -Wl,-rpath,/proc/1/root/usr/lib:/proc/1/root/lib \\
               "$REPO_ROOT/../self/tools/u60-ims-tap.c" -ldl -o "$REPO_ROOT/rootfs-overlay/usr/bin/u60-ims-tap"
           "$STRIP" "$REPO_ROOT/rootfs-overlay/usr/bin/u60-ims-tap"
           chmod 0755 "$REPO_ROOT/rootfs-overlay/usr/bin/u60-ims-tap"
+          "$CC" -O2 -Wall -Wextra "$REPO_ROOT/../self/tools/u60-stk-cat.c" -o "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-stk-cat"
+          "$STRIP" "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-stk-cat"
+          chmod 0755 "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-stk-cat"
           ''' + anchor2
           assert anchor2 in s, 'package-mwrt-installer.py anchor not found in build-from-source.sh'
           s = s.replace(anchor2, inject2, 1)
           open(p, 'w').write(s)
           PY
+
+          # 1b. Patch native-screen/src/ui_main.c for SIM Quick Confirm PIN modal + Incoming SMS popup
+          python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
+
+          # 1c. Add u60-stk-cat procd init script
+          mkdir -p rootfs-overlay/etc/init.d rootfs-overlay/etc/rc.d
+          cat > rootfs-overlay/etc/init.d/u60-stk-cat <<'STKINIT'
+          #!/bin/sh /etc/rc.common
+          START=92
+          STOP=10
+          USE_PROCD=1
+
+          start_service() {
+              procd_open_instance
+              procd_set_param command /usr/sbin/u60-stk-cat
+              procd_set_param respawn 3600 5 5
+              procd_close_instance
+          }
+          STKINIT
+          chmod 0755 rootfs-overlay/etc/init.d/u60-stk-cat
+          ln -snf ../init.d/u60-stk-cat rootfs-overlay/etc/rc.d/S92u60-stk-cat
 
           # 2. Enable luci-app-openclash and tcpdump in OpenWrt config (no sngrep)
           sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d' configs/u60-b31-stage5.config
@@ -208,7 +232,8 @@ jobs:
           echo "$LIST" | grep -Eq '^rootfs/usr/(s?bin)/tcpdump$' || { echo "missing tcpdump in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/bin/tcpdump-full$' || { echo "missing tcpdump-full in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/bin/u60-ims-tap$' || { echo "missing u60-ims-tap in installer"; exit 1; }
-          echo "[OK] Verified built-in mihomo, luci-app-openclash, tcpdump, tcpdump-full, and u60-ims-tap in installer!"
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-stk-cat$' || { echo "missing u60-stk-cat in installer"; exit 1; }
+          echo "[OK] Verified built-in mihomo, luci-app-openclash, tcpdump, tcpdump-full, u60-ims-tap, and u60-stk-cat in installer!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
           cd src
