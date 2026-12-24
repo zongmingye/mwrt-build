@@ -131,6 +131,7 @@ jobs:
           STKINIT
           chmod 0755 rootfs-overlay/etc/init.d/u60-stk-cat
           ln -snf ../init.d/u60-stk-cat rootfs-overlay/etc/rc.d/S92u60-stk-cat
+          ln -snf ../init.d/u60-stk-cat rootfs-overlay/etc/rc.d/K10u60-stk-cat
 
           cat > rootfs-overlay/etc/init.d/u60-usb-headset <<'HSINIT'
           #!/bin/sh /etc/rc.common
@@ -147,6 +148,7 @@ jobs:
           HSINIT
           chmod 0755 rootfs-overlay/etc/init.d/u60-usb-headset
           ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/S93u60-usb-headset
+          ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/K10u60-usb-headset
 
           # 1d. Install u60-iperf LAN speedtest backend + LuCI page
           mkdir -p rootfs-overlay/usr/sbin rootfs-overlay/usr/libexec/rpcd \
@@ -270,7 +272,9 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/usr/bin/tcpdump-full$' || { echo "missing tcpdump-full in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/bin/u60-ims-tap$' || { echo "missing u60-ims-tap in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-stk-cat$' || { echo "missing u60-stk-cat in installer"; exit 1; }
-          echo "[OK] Verified built-in mihomo, luci-app-openclash, tcpdump, tcpdump-full, u60-ims-tap, and u60-stk-cat in installer!"
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-usb-headset$' || { echo "missing u60-usb-headset in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/bin/iperf3$' || { echo "missing iperf3 in installer"; exit 1; }
+          echo "[OK] Verified built-in mihomo, luci-app-openclash, tcpdump, tcpdump-full, u60-ims-tap, u60-stk-cat, u60-usb-headset, and iperf3 in installer!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
           cd src
