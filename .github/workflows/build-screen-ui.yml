@@ -1,0 +1,40 @@
+name: build-screen-ui
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: self
+      - name: Clone upstream Mwrt-Mu5250
+        run: git clone --depth 1 https://github.com/Jack-bin183/Mwrt-Mu5250.git src
+      - name: Patch native-screen/src/ui_main.c
+        run: python3 self/tools/patch-native-screen.py src/native-screen/src/ui_main.c
+      - name: Compile u60-screen-ui and u60-stk-cat natively on ARM64 Alpine musl
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w alpine:3.21 sh -c '
+            apk add --no-cache gcc musl-dev linux-headers freetype-dev freetype-static zlib-static libpng-static brotli-static bzip2-static file >/dev/null
+            # 1. Build u60-stk-cat
+            gcc -O2 -Wall -Wextra self/tools/u60-stk-cat.c -o u60-stk-cat
+            strip u60-stk-cat
+            # 2. Build u60-screen-ui (with static freetype matching OpenWrt runtime)
+            mkdir -p /tmp/objs
+            CFLAGS="-std=c11 -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -Isrc/native-screen/include -I/usr/include/freetype2"
+            OBJS=""
+            for f in backlight drm_disp json key_input qrcodegen touch_input gfx state ui_main; do
+              gcc $CFLAGS -c src/native-screen/src/${f}.c -o /tmp/objs/${f}.o
+              OBJS="$OBJS /tmp/objs/${f}.o"
+            done
+            gcc -O2 $OBJS /usr/lib/libfreetype.a /usr/lib/libpng.a /usr/lib/libz.a /usr/lib/libbz2.a /usr/lib/libbrotlidec.a /usr/lib/libbrotlicommon.a -Wl,--gc-sections -lm -o u60-screen-ui
+            strip u60-screen-ui
+            file u60-stk-cat u60-screen-ui
+            ls -lh u60-stk-cat u60-screen-ui
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: u60-screen-bundle
+          path: |
+            u60-stk-cat
+            u60-screen-ui
