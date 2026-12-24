@@ -19,6 +19,11 @@ inc_anchor = "#include <sys/socket.h>"
 assert inc_anchor in s, "missing sys/socket.h anchor"
 s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h\"", 1)
 
+# 1b. Add SUB_DIALER enum value
+sub_anchor = "    SUB_LATENCY    = 22,\n};"
+assert sub_anchor in s, "missing SUB_LATENCY anchor"
+s = s.replace(sub_anchor, "    SUB_LATENCY    = 22,\n    SUB_DIALER     = 23,\n};", 1)
+
 # 2. Add new ACT_* enum values
 act_anchor = "    ACT_CHPROBE_SELECT_CH,\n};"
 assert act_anchor in s, "missing ACT enum anchor"
@@ -31,6 +36,10 @@ s = s.replace(act_anchor, """    ACT_CHPROBE_SELECT_CH,
     ACT_STK_ITEM,
     ACT_SMS_POPUP_CLOSE,
     ACT_SMS_POPUP_OPEN,
+    ACT_DIAL_CHAR,
+    ACT_DIAL_DEL,
+    ACT_DIAL_CLR,
+    ACT_DIAL_CALL,
 };""", 1)
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
@@ -55,7 +64,49 @@ s = s.replace(nav_anchor, """    char     toast[96];
     int      sms_popup_open;
     uint32_t sms_popup_until;
     char     sms_popup_seen_id[24];
+    /* Voice Dialpad state */
+    char     dial_num[32];
 } ui_nav_t;
+
+static int usb_headset_connected(char *name_out, size_t cap)
+{
+    if (name_out && cap) name_out[0] = '\\0';
+    FILE *f = fopen("/tmp/u60-usb-headset.status", "r");
+    if (!f) return 0;
+    char line[128];
+    int conn = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "connected=1", 11)) conn = 1;
+        else if (name_out && cap && !strncmp(line, "name=", 5)) {
+            snprintf(name_out, cap, "%s", line + 5);
+            size_t l = strlen(name_out);
+            while (l > 0 && (name_out[l - 1] == '\\n' || name_out[l - 1] == '\\r')) name_out[--l] = '\\0';
+        }
+    }
+    fclose(f);
+    return conn;
+}
+
+static void voice_dial_async(const char *num)
+{
+    if (!num || !*num) return;
+    char clean[32];
+    size_t j = 0;
+    for (size_t i = 0; num[i] && j + 1 < sizeof(clean); i++) {
+        char c = num[i];
+        if ((c >= '0' && c <= '9') || c == '*' || c == '#' || c == '+')
+            clean[j++] = c;
+    }
+    clean[j] = '\\0';
+    if (!clean[0]) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char req[96];
+        snprintf(req, sizeof(req), "{\\"cmd\\":\\"dial\\",\\"number\\":\\"%s\\"}", clean);
+        execl("/usr/libexec/u60-voiced", "u60-voiced", "ctl", req, (char *)NULL);
+        _exit(127);
+    }
+}
 
 static int g_stk_fd = -1;
 
@@ -364,6 +415,67 @@ static void draw_stk_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, co
     }
 }
 
+static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th)
+{
+    char hs_name[64] = "";
+    int hs_ok = usb_headset_connected(hs_name, sizeof(hs_name));
+    int y = 66;
+
+    /* Headset & IMS status strip */
+    gfx_round_rect(g, 14, y, 292, 26, 13,
+                   hs_ok ? RGB(16, 185, 129) : RGB(51, 65, 85), hs_ok ? 55 : 160,
+                   hs_ok ? RGB(16, 185, 129) : th->txt_sub, hs_ok ? 180 : 80);
+    char sbuf[96];
+    if (hs_ok)
+        snprintf(sbuf, sizeof(sbuf), "USB 耳麦已连接%s", s->voice_ims ? " · VoNR/VoLTE 就绪" : "");
+    else
+        snprintf(sbuf, sizeof(sbuf), "未检测到 Type-C 耳麦%s", s->voice_ims ? " · VoNR 就绪" : "");
+    gfx_text_vcenter(g, FONT_UI, 11, 160, y + 13, sbuf,
+                     hs_ok ? RGB(110, 231, 183) : th->txt_sub, 255, ALIGN_CENTER);
+    y += 34;
+
+    /* Number display box */
+    gfx_round_rect(g, 14, y, 292, 46, 14, RGB(15, 23, 42), 235, th->accent, nv->dial_num[0] ? 190 : 75);
+    if (nv->dial_num[0]) {
+        char nfit[32];
+        utf8_fit_px(nfit, sizeof(nfit), nv->dial_num, FONT_NUM, 24, 268);
+        gfx_text_vcenter(g, FONT_NUM, 24, 160, y + 23, nfit, RGB(255, 255, 255), 255, ALIGN_CENTER);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 14, 160, y + 23, "请输入电话号码", th->txt_muted, 200, ALIGN_CENTER);
+    }
+    y += 56;
+
+    /* 3x4 phone keypad: 1-9, *, 0, # */
+    static const char *DLAB[12] = { "1","2","3","4","5","6","7","8","9","*","0","#" };
+    for (int idx = 0; idx < 12; idx++) {
+        int col = idx % 3, row = idx / 3;
+        int bx = 18 + col * 96, by = y + row * 56;
+        gfx_round_rect(g, bx, by, 88, 48, 14, RGB(30, 41, 59), 225, th->txt_sub, 85);
+        gfx_text_vcenter(g, FONT_NUM, 22, bx + 44, by + 24, DLAB[idx], th->txt_main, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, by, 88, 48, ACT_DIAL_CHAR, (int)(unsigned char)DLAB[idx][0]);
+    }
+    y += 4 * 56 + 6;
+
+    /* Bottom row: 清空 | 拨号 (green) | 退格 */
+    gfx_round_rect(g, 18, y, 76, 46, 16, RGB(51, 65, 85), 230, th->txt_sub, 85);
+    gfx_text_vcenter(g, FONT_UI, 14, 56, y + 23, "清空", th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 18, y, 76, 46, ACT_DIAL_CLR, 0);
+
+    int can_call = (nv->dial_num[0] != '\\0');
+    gfx_round_rect(g, 104, y, 112, 46, 23,
+                   can_call ? RGB(16, 185, 129) : RGB(51, 65, 85),
+                   can_call ? 245 : 180, RGB(255, 255, 255), can_call ? 50 : 25);
+    gfx_text_vcenter(g, FONT_UI, 16, 160, y + 23, "拨号",
+                     can_call ? RGB(255, 255, 255) : th->txt_muted, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 104, y, 112, 46, ACT_DIAL_CALL, 0);
+
+    gfx_round_rect(g, 226, y, 76, 46, 16, RGB(51, 65, 85), 230, th->txt_sub, 85);
+    gfx_text_vcenter(g, FONT_UI, 14, 264, y + 23, "退格", th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 226, y, 76, 46, ACT_DIAL_DEL, 0);
+
+    return y + 54;
+}
+
 """ + draw_anchor, 1)
 
 # 5. Render modals in render_frame (SMS popup below call/STK, STK modal at top priority)
@@ -434,7 +546,94 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         memset(nv->stk_pin, 0, sizeof(nv->stk_pin));
         nv->stk_open = 0;
         break;
+    case ACT_DIAL_CHAR: {
+        int dlen = (int)strlen(nv->dial_num);
+        if (dlen < (int)sizeof(nv->dial_num) - 1) {
+            nv->dial_num[dlen] = (char)param;
+            nv->dial_num[dlen + 1] = '\\0';
+        }
+        break;
+    }
+    case ACT_DIAL_DEL: {
+        int dlen = (int)strlen(nv->dial_num);
+        if (dlen > 0) nv->dial_num[dlen - 1] = '\\0';
+        break;
+    }
+    case ACT_DIAL_CLR:
+        nv->dial_num[0] = '\\0';
+        break;
+    case ACT_DIAL_CALL:
+        if (!nv->dial_num[0]) {
+            show_toast(nv, "请先输入号码", now_ms);
+        } else if (!s->voice_enabled) {
+            show_toast(nv, "请先开启语音通话开关", now_ms);
+        } else {
+            voice_dial_async(nv->dial_num);
+            show_toast(nv, "正在拨号...", now_ms);
+        }
+        break;
     case ACT_CLOSE_MODAL:""", 1)
+
+# 6b. Add Dialpad shortcut card at top of SUB_VOICE_LOG
+vlog_anchor = "    /* Section 1: Voicemail Recordings */"
+assert vlog_anchor in s, "missing SUB_VOICE_LOG Section 1 anchor"
+s = s.replace(vlog_anchor, """    /* Quick Dialpad Launch Card + USB Headset Status */
+    {
+        char hs_name[48] = "";
+        int hs_ok = usb_headset_connected(hs_name, sizeof(hs_name));
+        gfx_glass_card(g, 10, y, 300, 56, 14, hs_ok);
+        gfx_round_rect(g, 20, y + 12, 32, 32, 10, RGB(16, 185, 129), 235, RGB(255, 255, 255), 40);
+        gfx_icon_phone(g, 36, y + 28, RGB(255, 255, 255));
+        gfx_text_vcenter(g, FONT_UI, 14, 60, y + 20, "打开拨号盘", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 60, y + 38,
+                         hs_ok ? "Type-C 耳麦已就绪 · 点击拨打电话" : "点击输入号码发起 VoNR/VoLTE 通话",
+                         hs_ok ? RGB(110, 231, 183) : th->txt_sub, 240, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 14, 294, y + 28, "›", th->txt_muted, 220, ALIGN_RIGHT);
+        gfx_hit_add(g, 10, y, 300, 56, ACT_OPEN_SUB, SUB_DIALER);
+        y += 66;
+    }
+
+    /* Section 1: Voicemail Recordings */""", 1)
+
+# 6c. Wire SUB_DIALER title & draw dispatch
+title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
+assert title_anchor in s, "missing SUB_BARK title anchor"
+s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
+
+disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;"
+assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
+s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+
+# 6d. Enhance draw_call_modal: add green Answer button on incoming + USB headset status
+call_hint_anchor = '''    if (incoming) {
+        gfx_round_rect(g, 32, 330, 120, 46, 23, RGB(220, 38, 38), 238, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 92, 353, "挂断", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 28, 326, 128, 54, ACT_VOICE_HANGUP, 0);
+
+        gfx_round_rect(g, 168, 330, 120, 46, 23, RGB(139, 92, 246), 238, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 228, 353, "转留言", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 164, 326, 128, 54, ACT_VOICE_DIVERT_VM, 0);
+    }'''
+assert call_hint_anchor in s, "missing draw_call_modal incoming buttons anchor"
+s = s.replace(call_hint_anchor, '''    {
+        char hs_name[48] = "";
+        if (usb_headset_connected(hs_name, sizeof(hs_name))) {
+            gfx_text_vcenter(g, FONT_UI, 11, 160, 304, "USB Type-C 耳麦已连接 · 本机音频通道", RGB(110, 231, 183), 245, ALIGN_CENTER);
+        }
+    }
+    if (incoming) {
+        gfx_round_rect(g, 26, 322, 128, 44, 22, RGB(220, 38, 38), 238, RGB(255, 255, 255), 45);
+        gfx_text_vcenter(g, FONT_UI, 15, 90, 344, "挂断", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 22, 318, 136, 52, ACT_VOICE_HANGUP, 0);
+
+        gfx_round_rect(g, 166, 322, 128, 44, 22, RGB(16, 185, 129), 245, RGB(255, 255, 255), 50);
+        gfx_text_vcenter(g, FONT_UI, 15, 230, 344, "接听", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 162, 318, 136, 52, ACT_VOICE_ANSWER, 0);
+
+        gfx_round_rect(g, 92, 372, 136, 26, 13, RGB(139, 92, 246), 190, RGB(255, 255, 255), 40);
+        gfx_text_vcenter(g, FONT_UI, 12, 160, 385, "转语音留言", RGB(255, 255, 255), 245, ALIGN_CENTER);
+        gfx_hit_add(g, 88, 370, 144, 30, ACT_VOICE_DIVERT_VM, 0);
+    }''', 1)
 
 # 7. Trigger SMS popup on new SMS wake (both screen-off and screen-on)
 sms_wake_anchor = """                if (wake_sms) {
