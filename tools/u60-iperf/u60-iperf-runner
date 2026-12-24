@@ -1,0 +1,306 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-3.0-or-later
+// u60-iperf-runner: Real-time JSON-stream iPerf3 server/client runner for U60 Pro
+
+import * as fs from 'fs';
+
+const LIVE_FILE = '/tmp/u60-iperf-live.json';
+const HIST_FILE = '/tmp/u60-iperf-history.json';
+const SRV_PID   = '/tmp/u60-iperf-srv.pid';
+const CLI_PID   = '/tmp/u60-iperf-cli.pid';
+
+function mypid() {
+	return int(fs.readlink('/proc/self') ?? 0);
+}
+
+function write_json_atomic(path, obj) {
+	let tmp = path + '.tmp.' + mypid();
+	fs.writefile(tmp, sprintf('%J', obj));
+	fs.rename(tmp, path);
+}
+
+function read_json_safe(path, fallback) {
+	let raw = fs.readfile(path);
+	if (!raw) return fallback;
+	try { return json(raw); } catch (e) { return fallback; }
+}
+
+function round1(v) {
+	if (type(v) != 'int' && type(v) != 'double') return 0;
+	return int(v * 10 + 0.5) / 10.0;
+}
+
+function now_str() {
+	let p = fs.popen('date "+%m-%d %H:%M:%S"', 'r');
+	let s = p ? trim(p.read('all') ?? '') : '';
+	if (p) p.close();
+	return s;
+}
+
+function append_history(entry) {
+	let hist = read_json_safe(HIST_FILE, []);
+	if (type(hist) != 'array') hist = [];
+	unshift(hist, entry);
+	if (length(hist) > 15) hist = slice(hist, 0, 15);
+	write_json_atomic(HIST_FILE, hist);
+}
+
+function run_stream(cmd, mode, base_state, on_done) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) {
+		base_state.active = false;
+		base_state.error = '无法启动 iperf3 进程';
+		write_json_atomic(LIVE_FILE, base_state);
+		return null;
+	}
+
+	let st = {
+		active: (mode == 'client'),
+		mode: mode,
+		direction: base_state.direction ?? 'idle',
+		phase: base_state.phase ?? '',
+		peer_ip: base_state.peer_ip ?? '',
+		protocol: 'TCP',
+		streams: base_state.streams ?? 1,
+		duration: base_state.duration ?? 0,
+		elapsed_s: 0,
+		up_mbps: base_state.up_mbps ?? 0,
+		down_mbps: base_state.down_mbps ?? 0,
+		up_peak: base_state.up_peak ?? 0,
+		down_peak: base_state.down_peak ?? 0,
+		retrans: 0,
+		error: '',
+		updated_ts: time()
+	};
+	write_json_atomic(LIVE_FILE, st);
+
+	let last_end = null;
+	let line;
+	while ((line = p.read('line')) != null) {
+		line = trim(line);
+		if (!length(line) || substr(line, 0, 1) != '{') continue;
+		let obj;
+		try { obj = json(line); } catch (e) { continue; }
+		if (type(obj) != 'object' || !obj.event) continue;
+
+		let ev = obj.event;
+		let d = obj.data ?? {};
+
+		if (ev == 'start') {
+			let ts = d.test_start ?? {};
+			let peer = '';
+			if (d.accepted_connection && d.accepted_connection.host) peer = d.accepted_connection.host;
+			else if (d.connecting_to && d.connecting_to.host) peer = d.connecting_to.host;
+			else if (type(d.connected) == 'array' && length(d.connected) > 0) peer = d.connected[0].remote_host ?? '';
+
+			let is_bidir = !!ts.bidir;
+			let is_rev = !!ts.reverse;
+			let dir = 'upload';
+			if (is_bidir) dir = 'bidir';
+			else if (mode == 'server') dir = is_rev ? 'download' : 'upload';
+			else dir = is_rev ? 'upload' : 'download';
+
+			st.active = true;
+			st.peer_ip = peer || st.peer_ip;
+			st.protocol = ts.protocol ?? 'TCP';
+			st.streams = ts.num_streams ?? 1;
+			st.duration = ts.duration ?? st.duration;
+			st.direction = dir;
+			st.elapsed_s = 0;
+			st.retrans = 0;
+			st.error = '';
+			if (mode == 'server' || base_state.reset_rates) {
+				st.up_mbps = 0; st.down_mbps = 0;
+				st.up_peak = 0; st.down_peak = 0;
+			}
+			st.updated_ts = time();
+			write_json_atomic(LIVE_FILE, st);
+		} else if (ev == 'interval') {
+			let sum = d.sum ?? {};
+			let srev = d.sum_bidir_reverse ?? null;
+			let sec = sum.seconds ?? 0;
+			if (sec < 0.05) continue; /* skip tiny trailing flush interval */
+
+			let bps = sum.bits_per_second ?? 0;
+			let mbps = round1(bps / 1000000.0);
+			if (sum.sender) {
+				/* U60 is sending => Downlink (U60 -> client) */
+				st.down_mbps = mbps;
+				if (mbps > st.down_peak) st.down_peak = mbps;
+				if (sum.retransmits != null) st.retrans += sum.retransmits;
+			} else {
+				/* U60 is receiving => Uplink (client -> U60) */
+				st.up_mbps = mbps;
+				if (mbps > st.up_peak) st.up_peak = mbps;
+			}
+
+			if (type(srev) == 'object') {
+				let rmbps = round1((srev.bits_per_second ?? 0) / 1000000.0);
+				if (srev.sender) {
+					st.down_mbps = rmbps;
+					if (rmbps > st.down_peak) st.down_peak = rmbps;
+					if (srev.retransmits != null) st.retrans += srev.retransmits;
+				} else {
+					st.up_mbps = rmbps;
+					if (rmbps > st.up_peak) st.up_peak = rmbps;
+				}
+			}
+
+			st.elapsed_s = round1(sum.end ?? st.elapsed_s);
+			st.updated_ts = time();
+			write_json_atomic(LIVE_FILE, st);
+		} else if (ev == 'end') {
+			let down_final = 0;
+			let up_final = 0;
+			let retr = 0;
+			let dur = st.elapsed_s;
+
+			let ss = d.sum_sent ?? null;
+			let sr = d.sum_received ?? null;
+			let ss_rev = d.sum_sent_bidir_reverse ?? null;
+			let sr_rev = d.sum_received_bidir_reverse ?? null;
+
+			if (mode == 'server') {
+				if (ss && ss.sender && (ss.bits_per_second ?? 0) > 0) {
+					down_final = round1(ss.bits_per_second / 1000000.0);
+					retr += (ss.retransmits ?? 0);
+					dur = round1(ss.seconds ?? dur);
+				}
+				if (sr && !sr.sender && (sr.bits_per_second ?? 0) > 0) {
+					up_final = round1(sr.bits_per_second / 1000000.0);
+					dur = round1(sr.seconds ?? dur);
+				}
+				if (ss_rev && ss_rev.sender && (ss_rev.bits_per_second ?? 0) > 0) {
+					down_final = round1(ss_rev.bits_per_second / 1000000.0);
+					retr += (ss_rev.retransmits ?? 0);
+				}
+				if (sr_rev && !sr_rev.sender && (sr_rev.bits_per_second ?? 0) > 0) {
+					up_final = round1(sr_rev.bits_per_second / 1000000.0);
+				}
+			} else {
+				/* Client mode on U60 */
+				if (st.direction == 'download') {
+					down_final = round1(((sr && sr.bits_per_second) || (ss && ss.bits_per_second) || 0) / 1000000.0);
+					retr += (ss && ss.retransmits) ? ss.retransmits : 0;
+					dur = round1((sr && sr.seconds) || (ss && ss.seconds) || dur);
+				} else if (st.direction == 'upload') {
+					up_final = round1(((sr && sr.bits_per_second) || (ss && ss.bits_per_second) || 0) / 1000000.0);
+					retr += (ss && ss.retransmits) ? ss.retransmits : 0;
+					dur = round1((sr && sr.seconds) || (ss && ss.seconds) || dur);
+				} else {
+					/* bidir client: primary stream U60 sends (down), reverse stream U60 receives (up) */
+					down_final = round1(((sr && sr.bits_per_second) || (ss && ss.bits_per_second) || 0) / 1000000.0);
+					up_final = round1(((sr_rev && sr_rev.bits_per_second) || (ss_rev && ss_rev.bits_per_second) || 0) / 1000000.0);
+					retr += (ss && ss.retransmits) ? ss.retransmits : 0;
+					dur = round1((sr && sr.seconds) || dur);
+				}
+			}
+
+			if (down_final > 0) st.down_mbps = down_final;
+			if (up_final > 0) st.up_mbps = up_final;
+			if (down_final > st.down_peak) st.down_peak = down_final;
+			if (up_final > st.up_peak) st.up_peak = up_final;
+			st.retrans = retr;
+			st.elapsed_s = dur;
+			st.active = false;
+			st.updated_ts = time();
+			write_json_atomic(LIVE_FILE, st);
+
+			last_end = {
+				time: now_str(),
+				mode: (mode == 'server') ? '服务端(被动)' : '客户端(主动)',
+				direction: st.direction,
+				peer_ip: st.peer_ip,
+				down_mbps: down_final,
+				up_mbps: up_final,
+				retrans: retr,
+				duration_s: dur
+			};
+			if (on_done) on_done(last_end);
+		} else if (ev == 'error') {
+			st.active = false;
+			st.error = (type(d) == 'string') ? d : (d.error ?? '测速异常中止');
+			st.updated_ts = time();
+			write_json_atomic(LIVE_FILE, st);
+		}
+	}
+	p.close();
+	return last_end;
+}
+
+let action = ARGV[0];
+if (action == 'server') {
+	let port = int(ARGV[1] ?? 5201);
+	if (port < 1024 || port > 65535) port = 5201;
+	fs.writefile(SRV_PID, '' + mypid() + '\n');
+	let cmd = sprintf('iperf3 -s -p %d -i 1 --json-stream --forceflush 2>&1', port);
+	run_stream(cmd, 'server', { direction: 'idle', phase: 'listening', reset_rates: true }, function(res) {
+		append_history(res);
+	});
+	fs.unlink(SRV_PID);
+} else if (action == 'client') {
+	let target   = ARGV[1] ?? '';
+	let port     = int(ARGV[2] ?? 5201);
+	let duration = int(ARGV[3] ?? 8);
+	let parallel = int(ARGV[4] ?? 4);
+	let dir_mode = ARGV[5] ?? 'both';
+
+	if (!match(target, /^[0-9a-zA-Z.:_-]+$/)) exit(1);
+	if (port < 1 || port > 65535) port = 5201;
+	if (duration < 2 || duration > 60) duration = 8;
+	if (parallel < 1 || parallel > 16) parallel = 4;
+
+	fs.writefile(CLI_PID, '' + mypid() + '\n');
+
+	if (dir_mode == 'both') {
+		let cmd_dl = sprintf("iperf3 -c '%s' -p %d -t %d -P %d -i 1 --json-stream --forceflush 2>&1",
+			target, port, duration, parallel);
+		let r1 = run_stream(cmd_dl, 'client', {
+			direction: 'download', phase: 'download', peer_ip: target,
+			streams: parallel, duration: duration, reset_rates: true
+		}, null);
+
+		if (r1) {
+			let cmd_ul = sprintf("iperf3 -c '%s' -p %d -t %d -P %d -R -i 1 --json-stream --forceflush 2>&1",
+				target, port, duration, parallel);
+			let r2 = run_stream(cmd_ul, 'client', {
+				direction: 'upload', phase: 'upload', peer_ip: target,
+				streams: parallel, duration: duration,
+				down_mbps: r1.down_mbps, down_peak: r1.down_mbps, reset_rates: false
+			}, null);
+
+			let combined = {
+				time: now_str(),
+				mode: '客户端(主动)',
+				direction: 'both',
+				peer_ip: target,
+				down_mbps: r1.down_mbps,
+				up_mbps: r2 ? r2.up_mbps : 0,
+				retrans: (r1.retrans ?? 0) + (r2 ? (r2.retrans ?? 0) : 0),
+				duration_s: round1((r1.duration_s ?? 0) + (r2 ? (r2.duration_s ?? 0) : 0))
+			};
+			append_history(combined);
+			let cur = read_json_safe(LIVE_FILE, {});
+			cur.active = false;
+			cur.phase = 'done';
+			cur.down_mbps = combined.down_mbps;
+			cur.up_mbps = combined.up_mbps;
+			cur.updated_ts = time();
+			write_json_atomic(LIVE_FILE, cur);
+		}
+	} else {
+		let extra = '';
+		if (dir_mode == 'upload') extra = '-R';
+		else if (dir_mode == 'bidir') extra = '--bidir';
+		let cmd = sprintf("iperf3 -c '%s' -p %d -t %d -P %d %s -i 1 --json-stream --forceflush 2>&1",
+			target, port, duration, parallel, extra);
+		run_stream(cmd, 'client', {
+			direction: dir_mode, phase: dir_mode, peer_ip: target,
+			streams: parallel, duration: duration, reset_rates: true
+		}, function(res) {
+			append_history(res);
+		});
+	}
+
+	fs.unlink(CLI_PID);
+}
