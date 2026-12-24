@@ -42,7 +42,13 @@
 #define CAT_EVT_GET_INPUT         (1u << 2)
 #define CAT_EVT_SETUP_MENU        (1u << 3)
 #define CAT_EVT_SELECT_ITEM       (1u << 4)
+#define CAT_EVT_SEND_SMS          (1u << 5)
 #define CAT_EVT_END_PROACTIVE     (1u << 10)
+#define CAT_EVT_PLAY_TONE         (1u << 11)
+#define CAT_EVT_OPEN_CHANNEL      (1u << 17)
+#define CAT_EVT_CLOSE_CHANNEL     (1u << 18)
+#define CAT_EVT_SEND_DATA         (1u << 19)
+#define CAT_EVT_RECEIVE_DATA      (1u << 20)
 
 #define STK_SOCK_PATH "/tmp/u60-stk-cat.sock"
 
@@ -640,13 +646,21 @@ int main(int argc, char **argv) {
     }
 
     uint32_t mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-                    CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM | CAT_EVT_END_PROACTIVE;
+                    CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM | CAT_EVT_SEND_SMS |
+                    CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE |
+                    CAT_EVT_OPEN_CHANNEL | CAT_EVT_CLOSE_CHANNEL |
+                    CAT_EVT_SEND_DATA | CAT_EVT_RECEIVE_DATA;
     if (qmi_cat_register_events(&cat, mask, 0x03) != 0) {
-        /* Fallback without TLV 0x11 slot_mask */
-        if (qmi_cat_register_events(&cat, mask, 0) != 0) {
-            fprintf(stderr, "[u60-stk-cat] ERROR: QMI_CAT_SET_EVENT_REPORT failed\n");
-            close(cat.fd);
-            return 1;
+        /* Fallback to UI + SendSMS + EndProactive if BIP bits rejected */
+        mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
+               CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM | CAT_EVT_SEND_SMS |
+               CAT_EVT_END_PROACTIVE;
+        if (qmi_cat_register_events(&cat, mask, 0x03) != 0) {
+            if (qmi_cat_register_events(&cat, mask, 0) != 0) {
+                fprintf(stderr, "[u60-stk-cat] ERROR: QMI_CAT_SET_EVENT_REPORT failed\n");
+                close(cat.fd);
+                return 1;
+            }
         }
     }
 
@@ -712,12 +726,13 @@ int main(int argc, char **argv) {
                     if (3u + l > rem) break;
                     if (g_verbose) {
                         fprintf(stderr, "  TLV[0x%02x len=%u] ", t, l);
-                        for (uint16_t k = 0; k < l && k < 24; k++) fprintf(stderr, "%02x", q[3 + k]);
+                        for (uint16_t k = 0; k < l && k < 64; k++) fprintf(stderr, "%02x", q[3 + k]);
                         fprintf(stderr, "\n");
                     }
-                    if (t == 0x22 && l >= 1) slot = q[3];
+                    if (t == 0x50 && l >= 1) slot = q[3];
+                    else if (t == 0x22 && l == 1) slot = q[3];
                     else if (t == 0x1D) is_end = true;
-                    else if ((t >= 0x10 && t <= 0x14) && l > 6) {
+                    else if (((t >= 0x10 && t <= 0x16) || (t >= 0x1E && t <= 0x24)) && l > 6) {
                         cmd_tlv_type = t;
                         cmd_tlv = q + 3;
                         cmd_tlv_len = l;
