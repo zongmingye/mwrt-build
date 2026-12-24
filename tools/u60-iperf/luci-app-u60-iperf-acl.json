@@ -1,0 +1,15 @@
+{
+	"luci-app-u60-iperf": {
+		"description": "Grant access to U60 Pro LAN iPerf3 Speedtest",
+		"read": {
+			"ubus": {
+				"u60.iperf": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"u60.iperf": [ "server_start", "server_stop", "client_start", "client_stop", "clear_history" ]
+			}
+		}
+	}
+}
