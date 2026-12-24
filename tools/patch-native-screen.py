@@ -17,7 +17,7 @@ if "ACT_STK_OK" in s:
 # 1. Add sys/un.h include
 inc_anchor = "#include <sys/socket.h>"
 assert inc_anchor in s, "missing sys/socket.h anchor"
-s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>", 1)
+s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h\"", 1)
 
 # 2. Add new ACT_* enum values
 act_anchor = "    ACT_CHPROBE_SELECT_CH,\n};"
@@ -165,9 +165,9 @@ s = s.replace(draw_anchor, """static void draw_sms_popup_modal(gfx_ctx_t *g, con
     gfx_glass_card(g, 12, 54, 296, 372, 20, 1);
     gfx_hit_add(g, 12, 54, 296, 372, ACT_NONE, 0);
 
-    const u60_sms_t *m = (s->sms_count > 0) ? &s->sms[0] : NULL;
-    const char *sender = (m && m->sender[0]) ? m->sender : "新短信";
-    const char *body   = (m && m->text[0]) ? m->text : "正在读取最新短信内容...";
+    const u60_sms_t *m = (s->sms_n > 0) ? &s->sms[0] : NULL;
+    const char *sender = (m && m->sender[0]) ? m->sender : (s->sms_latest_sender[0] ? s->sms_latest_sender : "新短信");
+    const char *body   = (m && m->text[0]) ? m->text : (s->sms_latest_text[0] ? s->sms_latest_text : "正在读取最新短信内容...");
     const char *code   = (m && m->code[0]) ? m->code : "";
 
     gfx_text_vcenter(g, FONT_UI, 15, 26, 78, "收到新短信", th->accent, 255, ALIGN_LEFT);
