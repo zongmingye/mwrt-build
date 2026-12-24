@@ -6,15 +6,21 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Zig (for aarch64-linux-musl cross-compile)
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.14.0
+      - name: Install aarch64-linux-musl cross-compiler
+        run: |
+          mkdir -p /tmp/tc
+          (curl -fsSL --retry 3 https://musl.cc/aarch64-linux-musl-cross.tgz | tar -xz -C /tmp/tc) || \
+          (curl -fsSL --retry 3 https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--musl--stable-2024.05-1.tar.bz2 | tar -xj -C /tmp/tc)
+          CC=$(find /tmp/tc -name 'aarch64*musl*-gcc' -type f | head -n 1)
+          test -x "$CC"
+          echo "CC=$CC" >> "$GITHUB_ENV"
       - name: Compile u60-ims-tap (aarch64-linux-musl dynamic)
         run: |
-          zig cc -target aarch64-linux-musl -O2 -Wall -Wextra \
+          "$CC" -O2 -Wall -Wextra -Wl,-rpath,/proc/1/root/usr/lib:/proc/1/root/lib \
             tools/u60-ims-tap.c -ldl -o u60-ims-tap
           file u60-ims-tap
+          file u60-ims-tap | grep -q "dynamically linked"
+          readelf -l u60-ims-tap | grep interpreter
           ls -la u60-ims-tap
       - uses: actions/upload-artifact@v4
         with:
