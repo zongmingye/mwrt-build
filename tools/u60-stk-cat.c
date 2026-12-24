@@ -657,10 +657,12 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
 
 int main(int argc, char **argv) {
     int auto_menu_id = 0;
+    bool test_pin = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) g_verbose = true;
         else if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) { g_interactive = true; g_verbose = true; }
         else if (!strcmp(argv[i], "--menu") && i + 1 < argc) { auto_menu_id = atoi(argv[++i]); g_verbose = true; }
+        else if (!strcmp(argv[i], "--test-pin")) { test_pin = true; g_verbose = true; }
     }
 
     signal(SIGINT, on_sig);
@@ -704,6 +706,20 @@ int main(int argc, char **argv) {
     int srv_fd = setup_unix_server();
     int cli_fd = -1;
     stk_prompt_t cur = {0};
+
+    if (test_pin) {
+        cur.active = true;
+        cur.uim_ref_id = 0xdeadbeef;
+        cur.slot = 1;
+        cur.cmd_type = STK_CMD_GET_INPUT;
+        cur.min_len = 4;
+        cur.max_len = 8;
+        cur.digits_only = true;
+        cur.hide_input = true;
+        cur.deadline_ms = now_ms() + 55000;
+        snprintf(cur.text, sizeof(cur.text), "中国移动 SIM 快捷确认：您正在登录统一认证，请输入 6 位确认口令");
+        (void)system("kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true");
+    }
 
     while (!g_stop) {
         if (cur.active && now_ms() >= cur.deadline_ms) {
@@ -794,8 +810,7 @@ int main(int argc, char **argv) {
                                     fprintf(stderr, "    item[%u]: %s\n", next.item_ids[k], next.item_labels[k]);
                             }
                             if (next.cmd_type == STK_CMD_PROVIDE_LOCAL_INFO) {
-                                uint8_t res = (next.cmd_qual == 0x03 || next.cmd_qual == 0x04) ? STK_RES_OK : 0x30;
-                                qmi_cat_send_tr(&cat, &next, res, NULL, 0);
+                                /* Modem handles 0x26 internally on SDX75; log only */
                                 continue;
                             }
                             if (next.cmd_type == STK_CMD_SETUP_MENU) {
@@ -812,6 +827,8 @@ int main(int argc, char **argv) {
                                 format_prompt_json(&cur, jbuf, sizeof(jbuf));
                                 (void)write(cli_fd, jbuf, strlen(jbuf));
                             }
+                            /* Wake u60-screen-ui immediately (even from s2idle) */
+                            (void)system("kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true");
                             /* Interactive CLI test mode for live SIM verification */
                             if (g_interactive) {
                                 fprintf(stderr, "\n>>> [SIM 快捷确认] %s\n", cur.text);
@@ -879,13 +896,20 @@ int main(int argc, char **argv) {
                 while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
                 if (!strncmp(line, "OK", 2)) {
                     const char *arg = (line[2] == ' ') ? (line + 3) : "";
-                    qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
+                    if (cur.uim_ref_id != 0xdeadbeef)
+                        qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
+                    else if (g_verbose)
+                        fprintf(stderr, "[u60-stk-cat] TEST-PIN received OK (len=%zu)\n", strlen(arg));
                     memset(&cur, 0, sizeof(cur));
                 } else if (!strncmp(line, "ITEM ", 5)) {
-                    qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
+                    if (cur.uim_ref_id != 0xdeadbeef)
+                        qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
                     memset(&cur, 0, sizeof(cur));
                 } else if (!strncmp(line, "CANCEL", 6)) {
-                    qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                    if (cur.uim_ref_id != 0xdeadbeef)
+                        qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                    else if (g_verbose)
+                        fprintf(stderr, "[u60-stk-cat] TEST-PIN received CANCEL\n");
                     memset(&cur, 0, sizeof(cur));
                 }
                 memset(line, 0, sizeof(line));
