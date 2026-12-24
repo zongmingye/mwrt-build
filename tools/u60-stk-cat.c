@@ -1,0 +1,735 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * u60-stk-cat.c - Qualcomm QMI_CAT (Service 10) USAT/STK Daemon for U60 Pro (SDX75)
+ *
+ * Enables China Mobile Super SIM Quick Confirm (SIM 快捷确认) & SIM Shield (SIM 盾)
+ * proactive commands (DISPLAY TEXT / GET INKEY / GET INPUT / SELECT ITEM) over AF_QIPCRTR,
+ * decodes 3GPP TS 31.111 BER-TLV + UCS2 (0x80/0x81/0x82) to UTF-8, and bridges UI prompts
+ * via Unix domain socket /tmp/u60-stk-cat.sock (zero password disk logging).
+ */
+
+#define _GNU_SOURCE
+#include <endian.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/qrtr.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SERVICE_CAT 10
+#define MODEM_NODE  3
+
+#define QMI_CAT_SET_EVENT_REPORT 0x0001
+#define QMI_CAT_EVENT_REPORT_IND 0x0001
+#define QMI_CAT_SEND_TR          0x0021
+
+/* Event report mask bits (QMI_CAT_SET_EVENT_REPORT TLV 0x10) */
+#define CAT_EVT_DISPLAY_TEXT      (1u << 0)
+#define CAT_EVT_GET_INKEY         (1u << 1)
+#define CAT_EVT_GET_INPUT         (1u << 2)
+#define CAT_EVT_SETUP_MENU        (1u << 3)
+#define CAT_EVT_SELECT_ITEM       (1u << 4)
+#define CAT_EVT_END_PROACTIVE     (1u << 10)
+
+#define STK_SOCK_PATH "/tmp/u60-stk-cat.sock"
+
+/* 3GPP TS 31.111 Proactive Command Types */
+#define STK_CMD_DISPLAY_TEXT 0x21
+#define STK_CMD_GET_INKEY    0x22
+#define STK_CMD_GET_INPUT    0x23
+#define STK_CMD_SELECT_ITEM  0x24
+#define STK_CMD_SETUP_MENU   0x25
+
+/* 3GPP TS 31.111 General Result Codes */
+#define STK_RES_OK              0x00
+#define STK_RES_USER_TERMINATED 0x10
+#define STK_RES_USER_BACK       0x11
+#define STK_RES_NO_RESPONSE     0x12
+
+static volatile sig_atomic_t g_stop = 0;
+static bool g_verbose = false;
+static bool g_interactive = false;
+
+static void on_sig(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static inline uint16_t le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+static inline uint32_t le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline void put16(uint8_t *p, uint16_t x) {
+    p[0] = (uint8_t)x;
+    p[1] = (uint8_t)(x >> 8);
+}
+static inline void put32(uint8_t *p, uint32_t x) {
+    p[0] = (uint8_t)x;
+    p[1] = (uint8_t)(x >> 8);
+    p[2] = (uint8_t)(x >> 16);
+    p[3] = (uint8_t)(x >> 24);
+}
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* -------------------- UTF-8 & 3GPP TS 31.111 Text Decoding -------------------- */
+static size_t utf8_append_cp(char *out, size_t cap, size_t pos, uint32_t cp) {
+    if (cp < 0x80) {
+        if (pos + 1 < cap) out[pos++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (pos + 2 < cap) {
+            out[pos++] = (char)(0xC0 | (cp >> 6));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (pos + 3 < cap) {
+            out[pos++] = (char)(0xE0 | (cp >> 12));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    return pos;
+}
+
+/* Decode 3GPP TS 31.111 Annex A (UCS2 0x80/0x81/0x82) or DCS-prefixed text string */
+static void decode_stk_text(const uint8_t *data, size_t len, bool has_dcs, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = '\0';
+    if (!data || !len) return;
+
+    size_t pos = 0;
+    uint8_t dcs = 0x04; /* default 8-bit */
+    const uint8_t *p = data;
+    size_t n = len;
+
+    if (has_dcs) {
+        dcs = p[0];
+        p++;
+        n--;
+    }
+    if (!n) return;
+
+    /* UCS2 (DCS == 0x08) or Annex A 0x80 prefix */
+    if ((has_dcs && dcs == 0x08) || (!has_dcs && p[0] == 0x80)) {
+        if (!has_dcs && p[0] == 0x80) { p++; n--; }
+        for (size_t i = 0; i + 1 < n; i += 2) {
+            uint16_t cp = ((uint16_t)p[i] << 8) | p[i + 1];
+            if (cp == 0xFFFF) break;
+            pos = utf8_append_cp(out, cap, pos, cp);
+        }
+        out[pos] = '\0';
+        return;
+    }
+
+    /* Annex A 0x81 half-page UCS2 */
+    if (!has_dcs && p[0] == 0x81 && n >= 3) {
+        size_t cnt = p[1];
+        uint16_t base = (uint16_t)p[2] << 7;
+        p += 3; n -= 3;
+        if (cnt > n) cnt = n;
+        for (size_t i = 0; i < cnt; i++) {
+            uint32_t cp = (p[i] & 0x80) ? (uint32_t)(base + (p[i] & 0x7F)) : (uint32_t)p[i];
+            pos = utf8_append_cp(out, cap, pos, cp);
+        }
+        out[pos] = '\0';
+        return;
+    }
+
+    /* Annex A 0x82 full-base UCS2 */
+    if (!has_dcs && p[0] == 0x82 && n >= 4) {
+        size_t cnt = p[1];
+        uint16_t base = ((uint16_t)p[2] << 8) | p[3];
+        p += 4; n -= 4;
+        if (cnt > n) cnt = n;
+        for (size_t i = 0; i < cnt; i++) {
+            uint32_t cp = (p[i] & 0x80) ? (uint32_t)(base + (p[i] & 0x7F)) : (uint32_t)p[i];
+            pos = utf8_append_cp(out, cap, pos, cp);
+        }
+        out[pos] = '\0';
+        return;
+    }
+
+    /* GSM 7-bit packed (DCS == 0x00) */
+    if (has_dcs && dcs == 0x00) {
+        size_t bit_pos = 0;
+        while (bit_pos + 7 <= n * 8) {
+            size_t byte_i = bit_pos / 8;
+            size_t bit_off = bit_pos % 8;
+            uint16_t val = p[byte_i];
+            if (byte_i + 1 < n) val |= (uint16_t)p[byte_i + 1] << 8;
+            uint8_t septet = (uint8_t)((val >> bit_off) & 0x7F);
+            if (septet == 0x0D && bit_pos + 7 == n * 8) break;
+            pos = utf8_append_cp(out, cap, pos, septet >= 0x20 ? septet : ' ');
+            bit_pos += 7;
+        }
+        out[pos] = '\0';
+        return;
+    }
+
+    /* Default 8-bit ASCII/Latin-1 */
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == 0xFF) break;
+        pos = utf8_append_cp(out, cap, pos, p[i]);
+    }
+    out[pos] = '\0';
+}
+
+/* -------------------- Parsed STK Proactive Command -------------------- */
+typedef struct {
+    bool     active;
+    uint32_t uim_ref_id;
+    uint8_t  slot;
+    uint8_t  cmd_num;
+    uint8_t  cmd_type;
+    uint8_t  cmd_qual;
+    uint8_t  min_len;
+    uint8_t  max_len;
+    bool     digits_only;
+    bool     ucs2_input;
+    bool     hide_input;
+    bool     yes_no;
+    char     text[512];
+    int      item_count;
+    uint8_t  item_ids[16];
+    char     item_labels[16][96];
+    int64_t  deadline_ms;
+} stk_prompt_t;
+
+static bool parse_ber_len(const uint8_t *p, size_t rem, size_t *out_len, size_t *hdr_bytes) {
+    if (rem < 1) return false;
+    if (p[0] < 0x80) {
+        *out_len = p[0];
+        *hdr_bytes = 1;
+        return 1 + *out_len <= rem;
+    }
+    if (p[0] == 0x81 && rem >= 2) {
+        *out_len = p[1];
+        *hdr_bytes = 2;
+        return 2 + *out_len <= rem;
+    }
+    if (p[0] == 0x82 && rem >= 3) {
+        *out_len = ((size_t)p[1] << 8) | p[2];
+        *hdr_bytes = 3;
+        return 3 + *out_len <= rem;
+    }
+    return false;
+}
+
+static bool parse_proactive_cmd(const uint8_t *raw, size_t raw_len, uint32_t ref_id,
+                                uint8_t slot, stk_prompt_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->uim_ref_id = ref_id;
+    out->slot = slot ? slot : 1;
+    if (raw_len < 4 || raw[0] != 0xD0) return false;
+
+    size_t body_len = 0, hdr_sz = 0;
+    if (!parse_ber_len(raw + 1, raw_len - 1, &body_len, &hdr_sz)) return false;
+
+    const uint8_t *p = raw + 1 + hdr_sz;
+    size_t rem = body_len;
+
+    while (rem >= 2) {
+        uint8_t tag = p[0] & 0x7F;
+        size_t tlen = 0, thdr = 0;
+        if (!parse_ber_len(p + 1, rem - 1, &tlen, &thdr)) break;
+        const uint8_t *v = p + 1 + thdr;
+
+        if (tag == 0x01 && tlen >= 3) { /* Command Details */
+            out->cmd_num = v[0];
+            out->cmd_type = v[1];
+            out->cmd_qual = v[2];
+        } else if (tag == 0x0D && tlen >= 1) { /* Text String */
+            decode_stk_text(v, tlen, true, out->text, sizeof(out->text));
+        } else if (tag == 0x05 && tlen >= 1 && out->text[0] == '\0') { /* Alpha Identifier */
+            decode_stk_text(v, tlen, false, out->text, sizeof(out->text));
+        } else if (tag == 0x11 && tlen >= 2) { /* Response Length */
+            out->min_len = v[0];
+            out->max_len = v[1];
+        } else if (tag == 0x0F && tlen >= 2 && out->item_count < 16) { /* Item */
+            int idx = out->item_count++;
+            out->item_ids[idx] = v[0];
+            decode_stk_text(v + 1, tlen - 1, false, out->item_labels[idx], sizeof(out->item_labels[idx]));
+        }
+
+        size_t adv = 1 + thdr + tlen;
+        p += adv;
+        rem -= adv;
+    }
+
+    if (out->cmd_type == STK_CMD_GET_INPUT) {
+        out->digits_only = !(out->cmd_qual & 0x01);
+        out->ucs2_input  = !!(out->cmd_qual & 0x02);
+        out->hide_input  = !!(out->cmd_qual & 0x04);
+    } else if (out->cmd_type == STK_CMD_GET_INKEY) {
+        out->digits_only = !(out->cmd_qual & 0x01);
+        out->ucs2_input  = !!(out->cmd_qual & 0x02);
+        out->yes_no      = !!(out->cmd_qual & 0x04);
+    }
+
+    out->active = (out->cmd_type != 0);
+    out->deadline_ms = now_ms() + 55000;
+    return out->active;
+}
+
+/* -------------------- Terminal Response Builder -------------------- */
+static size_t build_tr(const stk_prompt_t *p, uint8_t result, const char *input,
+                       uint8_t item_id, uint8_t *tr, size_t cap) {
+    size_t pos = 0;
+    if (cap < 32) return 0;
+
+    /* Command Details (0x81) */
+    tr[pos++] = 0x81; tr[pos++] = 0x03;
+    tr[pos++] = p->cmd_num; tr[pos++] = p->cmd_type; tr[pos++] = p->cmd_qual;
+    /* Device Identities (0x82): ME (0x82) -> UICC (0x81) */
+    tr[pos++] = 0x82; tr[pos++] = 0x02; tr[pos++] = 0x82; tr[pos++] = 0x81;
+    /* Result (0x83) */
+    tr[pos++] = 0x83; tr[pos++] = 0x01; tr[pos++] = result;
+
+    if (result == STK_RES_OK) {
+        if ((p->cmd_type == STK_CMD_GET_INPUT || p->cmd_type == STK_CMD_GET_INKEY) && input) {
+            size_t in_len = strlen(input);
+            if (p->cmd_type == STK_CMD_GET_INKEY && p->yes_no) {
+                /* Yes/No response: DCS=0x04, 0x01=Yes, 0x00=No */
+                tr[pos++] = 0x8D; tr[pos++] = 0x02; tr[pos++] = 0x04;
+                tr[pos++] = (input[0] == '1' || input[0] == 'y' || input[0] == 'Y') ? 0x01 : 0x00;
+            } else if (p->ucs2_input) {
+                size_t bytes = in_len * 2;
+                if (pos + 4 + bytes <= cap && bytes + 1 < 128) {
+                    tr[pos++] = 0x8D;
+                    tr[pos++] = (uint8_t)(bytes + 1);
+                    tr[pos++] = 0x08; /* UCS2 */
+                    for (size_t i = 0; i < in_len; i++) {
+                        tr[pos++] = 0x00;
+                        tr[pos++] = (uint8_t)input[i];
+                    }
+                }
+            } else {
+                if (pos + 4 + in_len <= cap && in_len + 1 < 128) {
+                    tr[pos++] = 0x8D;
+                    tr[pos++] = (uint8_t)(in_len + 1);
+                    tr[pos++] = 0x04; /* 8-bit unpacked ASCII/GSM */
+                    memcpy(tr + pos, input, in_len);
+                    pos += in_len;
+                }
+            }
+        } else if (p->cmd_type == STK_CMD_SELECT_ITEM && item_id) {
+            tr[pos++] = 0x90; tr[pos++] = 0x01; tr[pos++] = item_id;
+        }
+    }
+    return pos;
+}
+
+/* -------------------- QMI CAT QRTR Client -------------------- */
+typedef struct {
+    int                  fd;
+    struct sockaddr_qrtr addr;
+    uint16_t             txn;
+} qmi_cat_t;
+
+static int qmi_discover_cat(qmi_cat_t *m) {
+    struct sockaddr_qrtr ctrl = {0}, from;
+    struct qrtr_ctrl_pkt lookup = { .cmd = htole32(QRTR_TYPE_NEW_LOOKUP) };
+    socklen_t len = sizeof(ctrl);
+    m->fd = socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (m->fd < 0 || getsockname(m->fd, (struct sockaddr *)&ctrl, &len) < 0) return -1;
+    ctrl.sq_port = QRTR_PORT_CTRL;
+    lookup.server.service = htole32(SERVICE_CAT);
+    if (sendto(m->fd, &lookup, sizeof(lookup), 0, (struct sockaddr *)&ctrl, len) < 0) return -1;
+    int64_t deadline = now_ms() + 3000;
+    for (;;) {
+        int64_t left = deadline - now_ms();
+        struct pollfd p = { .fd = m->fd, .events = POLLIN };
+        if (left <= 0 || poll(&p, 1, (int)left) <= 0) return -1;
+        struct qrtr_ctrl_pkt msg;
+        socklen_t flen = sizeof(from);
+        ssize_t n = recvfrom(m->fd, &msg, sizeof(msg), 0, (struct sockaddr *)&from, &flen);
+        if (n != sizeof(msg) || from.sq_port != QRTR_PORT_CTRL ||
+            le32toh(msg.cmd) != QRTR_TYPE_NEW_SERVER ||
+            le32toh(msg.server.service) != SERVICE_CAT ||
+            le32toh(msg.server.node) != MODEM_NODE || !msg.server.port)
+            continue;
+        m->addr = (struct sockaddr_qrtr){
+            .sq_family = AF_QIPCRTR,
+            .sq_node   = MODEM_NODE,
+            .sq_port   = le32toh(msg.server.port)
+        };
+        return 0;
+    }
+}
+
+static int qmi_send_req(qmi_cat_t *m, uint16_t msg_id, const uint8_t *payload, size_t len,
+                        uint8_t *rx_out, size_t rx_cap, size_t *rx_len_out) {
+    uint8_t tx[1024] = {0}, rx[4096];
+    if (len + 7 > sizeof(tx)) return -1;
+    uint16_t txn = ++m->txn;
+    tx[0] = 0x00; /* Request */
+    put16(tx + 1, txn);
+    put16(tx + 3, msg_id);
+    put16(tx + 5, (uint16_t)len);
+    if (len) memcpy(tx + 7, payload, len);
+    if (sendto(m->fd, tx, len + 7, 0, (struct sockaddr *)&m->addr, sizeof(m->addr)) < 0) return -1;
+
+    int64_t deadline = now_ms() + 4000;
+    for (;;) {
+        int64_t left = deadline - now_ms();
+        struct pollfd p = { .fd = m->fd, .events = POLLIN };
+        if (left <= 0 || poll(&p, 1, (int)left) <= 0) return -1;
+        struct sockaddr_qrtr from;
+        socklen_t flen = sizeof(from);
+        ssize_t n = recvfrom(m->fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
+        if (n < 7 || from.sq_node != m->addr.sq_node || from.sq_port != m->addr.sq_port) continue;
+        if (rx[0] != 0x02 || le16(rx + 1) != txn || le16(rx + 3) != msg_id) continue;
+        size_t plen = (size_t)n - 7;
+        if (rx_out && rx_len_out) {
+            size_t cp = plen < rx_cap ? plen : rx_cap;
+            memcpy(rx_out, rx + 7, cp);
+            *rx_len_out = cp;
+        }
+        /* Check TLV 0x02 QMI result */
+        const uint8_t *q = rx + 7;
+        size_t rem = plen;
+        while (rem >= 3) {
+            uint8_t t = q[0];
+            uint16_t l = le16(q + 1);
+            if (3u + l > rem) break;
+            if (t == 0x02 && l == 4) {
+                uint16_t res = le16(q + 3);
+                uint16_t err = le16(q + 5);
+                if (res != 0) {
+                    fprintf(stderr, "[u60-stk-cat] QMI 0x%04x error=0x%04x\n", msg_id, err);
+                    return (int)err;
+                }
+                return 0;
+            }
+            q += 3 + l;
+            rem -= 3 + l;
+        }
+        return 0;
+    }
+}
+
+static int qmi_cat_register_events(qmi_cat_t *m, uint32_t mask, uint8_t slot_mask) {
+    uint8_t req[32];
+    size_t pos = 0;
+    /* TLV 0x10: Event Report Mask (uint32) */
+    req[pos++] = 0x10; put16(req + pos, 4); pos += 2;
+    put32(req + pos, mask); pos += 4;
+    if (slot_mask) {
+        /* TLV 0x11: Slot Mask (uint8) */
+        req[pos++] = 0x11; put16(req + pos, 1); pos += 2;
+        req[pos++] = slot_mask;
+    }
+    uint8_t resp[256];
+    size_t rlen = 0;
+    int rc = qmi_send_req(m, QMI_CAT_SET_EVENT_REPORT, req, pos, resp, sizeof(resp), &rlen);
+    if (rc == 0 && g_verbose) {
+        uint32_t reg_mask = 0;
+        const uint8_t *q = resp;
+        size_t rem = rlen;
+        while (rem >= 3) {
+            uint8_t t = q[0]; uint16_t l = le16(q + 1);
+            if (3u + l > rem) break;
+            if (t == 0x10 && l == 4) reg_mask = le32(q + 3);
+            q += 3 + l; rem -= 3 + l;
+        }
+        fprintf(stderr, "[u60-stk-cat] SET_EVENT_REPORT OK (requested=0x%08x, registered=0x%08x, slot_mask=0x%02x)\n",
+                mask, reg_mask, slot_mask);
+    }
+    return rc;
+}
+
+static int qmi_cat_send_tr(qmi_cat_t *m, const stk_prompt_t *p, uint8_t result,
+                           const char *input, uint8_t item_id) {
+    uint8_t tr[256];
+    size_t tr_len = build_tr(p, result, input, item_id, tr, sizeof(tr));
+    if (!tr_len) return -1;
+
+    uint8_t req[300];
+    size_t pos = 0;
+    /* TLV 0x01: Terminal Response { u32 uim_ref_id, u16 tr_len, u8 tr[tr_len] } */
+    req[pos++] = 0x01;
+    put16(req + pos, (uint16_t)(6 + tr_len)); pos += 2;
+    put32(req + pos, p->uim_ref_id); pos += 4;
+    put16(req + pos, (uint16_t)tr_len); pos += 2;
+    memcpy(req + pos, tr, tr_len); pos += tr_len;
+    /* TLV 0x10: Slot */
+    req[pos++] = 0x10; put16(req + pos, 1); pos += 2;
+    req[pos++] = p->slot ? p->slot : 1;
+
+    int rc = qmi_send_req(m, QMI_CAT_SEND_TR, req, pos, NULL, 0, NULL);
+    /* Wipe TR buffer (may contain user PIN) */
+    memset(tr, 0, sizeof(tr));
+    memset(req, 0, sizeof(req));
+    if (g_verbose) {
+        fprintf(stderr, "[u60-stk-cat] SEND_TR ref=0x%x cmd=0x%02x res=0x%02x -> rc=%d\n",
+                p->uim_ref_id, p->cmd_type, result, rc);
+    }
+    return rc;
+}
+
+/* -------------------- Unix Socket IPC for u60-screen-ui -------------------- */
+static int setup_unix_server(void) {
+    unlink(STK_SOCK_PATH);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa = {0};
+    sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, STK_SOCK_PATH, sizeof(sa.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(fd, 4) < 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(STK_SOCK_PATH, 0600);
+    return fd;
+}
+
+static void json_escape_append(char *dst, size_t cap, size_t *pos, const char *s) {
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            if (*pos + 2 < cap) { dst[(*pos)++] = '\\'; dst[(*pos)++] = (char)c; }
+        } else if (c == '\n') {
+            if (*pos + 2 < cap) { dst[(*pos)++] = '\\'; dst[(*pos)++] = 'n'; }
+        } else if (c == '\r') {
+            continue;
+        } else if (c >= 0x20) {
+            if (*pos + 1 < cap) dst[(*pos)++] = (char)c;
+        }
+    }
+    if (*pos < cap) dst[*pos] = '\0';
+}
+
+static void format_prompt_json(const stk_prompt_t *p, char *buf, size_t cap) {
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, cap - pos,
+        "{\"active\":%s,\"ref\":%u,\"slot\":%u,\"cmd\":%u,\"min\":%u,\"max\":%u,"
+        "\"digits\":%s,\"hide\":%s,\"yesno\":%s,\"text\":\"",
+        p->active ? "true" : "false", p->uim_ref_id, p->slot, p->cmd_type,
+        p->min_len, p->max_len,
+        p->digits_only ? "true" : "false",
+        p->hide_input ? "true" : "false",
+        p->yes_no ? "true" : "false");
+    json_escape_append(buf, cap, &pos, p->text);
+    pos += (size_t)snprintf(buf + pos, cap - pos, "\",\"items\":[");
+    for (int i = 0; i < p->item_count && pos + 16 < cap; i++) {
+        if (i) buf[pos++] = ',';
+        pos += (size_t)snprintf(buf + pos, cap - pos, "{\"id\":%u,\"label\":\"", p->item_ids[i]);
+        json_escape_append(buf, cap, &pos, p->item_labels[i]);
+        pos += (size_t)snprintf(buf + pos, cap - pos, "\"}");
+    }
+    snprintf(buf + pos, cap - pos, "]}\n");
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) g_verbose = true;
+        else if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) { g_interactive = true; g_verbose = true; }
+    }
+
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    signal(SIGPIPE, SIG_IGN);
+
+    qmi_cat_t cat = { .fd = -1 };
+    if (qmi_discover_cat(&cat) < 0) {
+        fprintf(stderr, "[u60-stk-cat] ERROR: failed to discover QMI_CAT (svc 10) on QRTR node 3\n");
+        return 1;
+    }
+    if (g_verbose) {
+        fprintf(stderr, "[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat.addr.sq_node, cat.addr.sq_port);
+    }
+
+    uint32_t mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
+                    CAT_EVT_SELECT_ITEM | CAT_EVT_END_PROACTIVE;
+    if (qmi_cat_register_events(&cat, mask, 0x03) != 0) {
+        /* Fallback without TLV 0x11 slot_mask */
+        if (qmi_cat_register_events(&cat, mask, 0) != 0) {
+            fprintf(stderr, "[u60-stk-cat] ERROR: QMI_CAT_SET_EVENT_REPORT failed\n");
+            close(cat.fd);
+            return 1;
+        }
+    }
+
+    int srv_fd = setup_unix_server();
+    int cli_fd = -1;
+    stk_prompt_t cur = {0};
+
+    while (!g_stop) {
+        if (cur.active && now_ms() >= cur.deadline_ms) {
+            if (g_verbose) fprintf(stderr, "[u60-stk-cat] Prompt ref=0x%x timed out -> sending NO_RESPONSE\n", cur.uim_ref_id);
+            qmi_cat_send_tr(&cat, &cur, STK_RES_NO_RESPONSE, NULL, 0);
+            memset(&cur, 0, sizeof(cur));
+            if (cli_fd >= 0) {
+                const char *clr = "{\"active\":false}\n";
+                (void)write(cli_fd, clr, strlen(clr));
+            }
+        }
+
+        struct pollfd pfds[3];
+        int nfds = 0;
+        pfds[nfds++] = (struct pollfd){ .fd = cat.fd, .events = POLLIN };
+        int srv_idx = -1, cli_idx = -1;
+        if (srv_fd >= 0) { srv_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = srv_fd, .events = POLLIN }; }
+        if (cli_fd >= 0) { cli_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = cli_fd, .events = POLLIN }; }
+
+        int rc = poll(pfds, (nfds_t)nfds, 250);
+        if (rc <= 0) continue;
+
+        /* 1. Incoming QMI_CAT Indication */
+        if (pfds[0].revents & POLLIN) {
+            uint8_t rx[4096];
+            struct sockaddr_qrtr from;
+            socklen_t flen = sizeof(from);
+            ssize_t n = recvfrom(cat.fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
+            if (n >= 7 && rx[0] == 0x04 && le16(rx + 3) == QMI_CAT_EVENT_REPORT_IND) {
+                const uint8_t *q = rx + 7;
+                size_t rem = (size_t)n - 7;
+                uint8_t slot = 1;
+                const uint8_t *cmd_tlv = NULL;
+                uint16_t cmd_tlv_len = 0;
+                uint8_t cmd_tlv_type = 0;
+                bool is_end = false;
+
+                while (rem >= 3) {
+                    uint8_t t = q[0];
+                    uint16_t l = le16(q + 1);
+                    if (3u + l > rem) break;
+                    if (t == 0x22 && l >= 1) slot = q[3];
+                    else if (t == 0x1D) is_end = true;
+                    else if ((t >= 0x10 && t <= 0x14) && l > 6) {
+                        cmd_tlv_type = t;
+                        cmd_tlv = q + 3;
+                        cmd_tlv_len = l;
+                    }
+                    q += 3 + l;
+                    rem -= 3 + l;
+                }
+
+                if (is_end) {
+                    if (g_verbose) fprintf(stderr, "[u60-stk-cat] End Proactive Session (slot=%u)\n", slot);
+                    memset(&cur, 0, sizeof(cur));
+                    if (cli_fd >= 0) {
+                        const char *clr = "{\"active\":false}\n";
+                        (void)write(cli_fd, clr, strlen(clr));
+                    }
+                } else if (cmd_tlv && cmd_tlv_len > 6) {
+                    uint32_t ref_id = le32(cmd_tlv);
+                    uint16_t raw_len = le16(cmd_tlv + 4);
+                    if (6u + raw_len <= cmd_tlv_len) {
+                        stk_prompt_t next;
+                        if (parse_proactive_cmd(cmd_tlv + 6, raw_len, ref_id, slot, &next)) {
+                            cur = next;
+                            if (g_verbose) {
+                                fprintf(stderr, "[u60-stk-cat] IND tlv=0x%02x slot=%u ref=0x%x cmd=0x%02x qual=0x%02x min=%u max=%u hide=%d text=\"%s\"\n",
+                                        cmd_tlv_type, cur.slot, cur.uim_ref_id, cur.cmd_type, cur.cmd_qual,
+                                        cur.min_len, cur.max_len, cur.hide_input, cur.text);
+                            }
+                            if (cli_fd >= 0) {
+                                char jbuf[2048];
+                                format_prompt_json(&cur, jbuf, sizeof(jbuf));
+                                (void)write(cli_fd, jbuf, strlen(jbuf));
+                            }
+                            /* Interactive CLI test mode for live SIM verification */
+                            if (g_interactive) {
+                                fprintf(stderr, "\n>>> [SIM 快捷确认] %s\n", cur.text);
+                                if (cur.cmd_type == STK_CMD_DISPLAY_TEXT) {
+                                    fprintf(stderr, ">>> 按 Enter 确认, 输入 q 取消: ");
+                                    char line[64] = {0};
+                                    if (fgets(line, sizeof(line), stdin)) {
+                                        uint8_t r = (line[0] == 'q' || line[0] == 'Q') ? STK_RES_USER_TERMINATED : STK_RES_OK;
+                                        qmi_cat_send_tr(&cat, &cur, r, NULL, 0);
+                                        memset(&cur, 0, sizeof(cur));
+                                    }
+                                } else if (cur.cmd_type == STK_CMD_GET_INPUT || cur.cmd_type == STK_CMD_GET_INKEY) {
+                                    fprintf(stderr, ">>> 输入回复/密码 (直接回车取消): ");
+                                    char line[64] = {0};
+                                    if (fgets(line, sizeof(line), stdin)) {
+                                        size_t ll = strlen(line);
+                                        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+                                        if (ll == 0) qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                                        else qmi_cat_send_tr(&cat, &cur, STK_RES_OK, line, 0);
+                                        memset(line, 0, sizeof(line));
+                                        memset(&cur, 0, sizeof(cur));
+                                    }
+                                } else if (cur.cmd_type == STK_CMD_SELECT_ITEM) {
+                                    for (int i = 0; i < cur.item_count; i++)
+                                        fprintf(stderr, "    [%u] %s\n", cur.item_ids[i], cur.item_labels[i]);
+                                    fprintf(stderr, ">>> 输入选项编号 (直接回车取消): ");
+                                    char line[32] = {0};
+                                    if (fgets(line, sizeof(line), stdin)) {
+                                        int id = atoi(line);
+                                        if (id <= 0) qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                                        else qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)id);
+                                        memset(&cur, 0, sizeof(cur));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 2. Accept UI client */
+        if (srv_idx >= 0 && (pfds[srv_idx].revents & POLLIN)) {
+            int nfd = accept4(srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (nfd >= 0) {
+                if (cli_fd >= 0) close(cli_fd);
+                cli_fd = nfd;
+                if (cur.active) {
+                    char jbuf[2048];
+                    format_prompt_json(&cur, jbuf, sizeof(jbuf));
+                    (void)write(cli_fd, jbuf, strlen(jbuf));
+                }
+            }
+        }
+
+        /* 3. Receive reply from u60-screen-ui: "OK <input>\n" / "ITEM <id>\n" / "CANCEL\n" */
+        if (cli_idx >= 0 && (pfds[cli_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char line[256] = {0};
+            ssize_t rn = read(cli_fd, line, sizeof(line) - 1);
+            if (rn <= 0) {
+                close(cli_fd);
+                cli_fd = -1;
+            } else if (cur.active) {
+                size_t ll = (size_t)rn;
+                while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+                if (!strncmp(line, "OK", 2)) {
+                    const char *arg = (line[2] == ' ') ? (line + 3) : "";
+                    qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
+                    memset(&cur, 0, sizeof(cur));
+                } else if (!strncmp(line, "ITEM ", 5)) {
+                    qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
+                    memset(&cur, 0, sizeof(cur));
+                } else if (!strncmp(line, "CANCEL", 6)) {
+                    qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                    memset(&cur, 0, sizeof(cur));
+                }
+                memset(line, 0, sizeof(line));
+            }
+        }
+    }
+
+    if (cur.active) qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+    qmi_cat_register_events(&cat, 0, 0x03);
+    if (cli_fd >= 0) close(cli_fd);
+    if (srv_fd >= 0) close(srv_fd);
+    unlink(STK_SOCK_PATH);
+    close(cat.fd);
+    return 0;
+}
