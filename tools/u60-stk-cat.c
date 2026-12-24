@@ -31,6 +31,7 @@
 #define QMI_CAT_SET_EVENT_REPORT     0x0001
 #define QMI_CAT_EVENT_REPORT_IND     0x0001
 #define QMI_CAT_SEND_TR              0x0021
+#define QMI_CAT_SEND_ENVELOPE_CMD    0x0022
 #define QMI_CAT_GET_CONFIGURATION    0x002A
 #define QMI_CAT_SET_CONFIGURATION    0x002B
 
@@ -537,6 +538,25 @@ static void format_prompt_json(const stk_prompt_t *p, char *buf, size_t cap) {
     snprintf(buf + pos, cap - pos, "]}\n");
 }
 
+static int qmi_cat_select_menu(qmi_cat_t *m, uint8_t slot, uint8_t item_id) {
+    /* 3GPP TS 31.111 Menu Selection Envelope (0xD3):
+     * D3 07 82 02 01 81 90 01 <item_id> */
+    uint8_t env[9] = { 0xD3, 0x07, 0x82, 0x02, 0x01, 0x81, 0x90, 0x01, item_id };
+    uint8_t req[32];
+    size_t pos = 0;
+    /* TLV 0x01: Envelope Command { u16 cmd_type(1=MenuSelection), u16 len, u8 data[len] } */
+    req[pos++] = 0x01; put16(req + pos, (uint16_t)(4 + sizeof(env))); pos += 2;
+    put16(req + pos, 1); pos += 2;
+    put16(req + pos, (uint16_t)sizeof(env)); pos += 2;
+    memcpy(req + pos, env, sizeof(env)); pos += sizeof(env);
+    /* TLV 0x10: Slot */
+    req[pos++] = 0x10; put16(req + pos, 1); pos += 2;
+    req[pos++] = slot ? slot : 1;
+    int rc = qmi_send_req(m, QMI_CAT_SEND_ENVELOPE_CMD, req, pos, NULL, 0, NULL);
+    fprintf(stderr, "[u60-stk-cat] SEND_ENVELOPE(MenuSelection item=%u slot=%u) -> rc=%d\n", item_id, slot, rc);
+    return rc;
+}
+
 static void qmi_cat_dump_diag(qmi_cat_t *m) {
     uint8_t resp[512];
     size_t rlen = 0;
@@ -560,9 +580,11 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
 }
 
 int main(int argc, char **argv) {
+    int auto_menu_id = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) g_verbose = true;
         else if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) { g_interactive = true; g_verbose = true; }
+        else if (!strcmp(argv[i], "--menu") && i + 1 < argc) { auto_menu_id = atoi(argv[++i]); g_verbose = true; }
     }
 
     signal(SIGINT, on_sig);
@@ -662,12 +684,22 @@ int main(int argc, char **argv) {
                     if (6u + raw_len <= cmd_tlv_len) {
                         stk_prompt_t next;
                         if (parse_proactive_cmd(cmd_tlv + 6, raw_len, ref_id, slot, &next)) {
-                            cur = next;
                             if (g_verbose) {
                                 fprintf(stderr, "[u60-stk-cat] IND tlv=0x%02x slot=%u ref=0x%x cmd=0x%02x qual=0x%02x min=%u max=%u hide=%d text=\"%s\"\n",
-                                        cmd_tlv_type, cur.slot, cur.uim_ref_id, cur.cmd_type, cur.cmd_qual,
-                                        cur.min_len, cur.max_len, cur.hide_input, cur.text);
+                                        cmd_tlv_type, next.slot, next.uim_ref_id, next.cmd_type, next.cmd_qual,
+                                        next.min_len, next.max_len, next.hide_input, next.text);
+                                for (int k = 0; k < next.item_count; k++)
+                                    fprintf(stderr, "    item[%u]: %s\n", next.item_ids[k], next.item_labels[k]);
                             }
+                            if (next.cmd_type == STK_CMD_SETUP_MENU) {
+                                if (auto_menu_id > 0) {
+                                    int id = auto_menu_id;
+                                    auto_menu_id = 0;
+                                    qmi_cat_select_menu(&cat, next.slot, (uint8_t)id);
+                                }
+                                continue;
+                            }
+                            cur = next;
                             if (cli_fd >= 0) {
                                 char jbuf[2048];
                                 format_prompt_json(&cur, jbuf, sizeof(jbuf));
