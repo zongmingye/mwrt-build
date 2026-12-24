@@ -41,10 +41,71 @@
 #define VOICE_FRAME_BYTE (VOICE_FRAME_SAMP * 2)
 
 static volatile sig_atomic_t g_stop = 0;
+static bool g_verbose = false;
 
 static void on_sig(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+/* -------------------- ALSA Mixer Auto-Unmute & Volume -------------------- */
+static void alsa_unmute_card(int card) {
+    char ctlpath[64];
+    snprintf(ctlpath, sizeof(ctlpath), "/dev/snd/controlC%d", card);
+    int fd = open(ctlpath, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+
+    struct snd_ctl_elem_list list;
+    memset(&list, 0, sizeof(list));
+    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list) < 0 || list.count == 0) {
+        close(fd);
+        return;
+    }
+    unsigned int cnt = list.count > 64 ? 64 : list.count;
+    struct snd_ctl_elem_id *ids = calloc(cnt, sizeof(*ids));
+    if (!ids) { close(fd); return; }
+    list.space = cnt;
+    list.pids = ids;
+    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list) < 0) {
+        free(ids);
+        close(fd);
+        return;
+    }
+
+    for (unsigned int i = 0; i < list.used; i++) {
+        struct snd_ctl_elem_info info;
+        memset(&info, 0, sizeof(info));
+        info.id = ids[i];
+        if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info) < 0) continue;
+        if (info.id.iface != SNDRV_CTL_ELEM_IFACE_MIXER) continue;
+
+        struct snd_ctl_elem_value val;
+        memset(&val, 0, sizeof(val));
+        val.id = info.id;
+
+        if (info.type == SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
+            /* Unmute Playback & Capture switches */
+            for (unsigned int c = 0; c < info.count && c < 8; c++)
+                val.value.integer.value[c] = 1;
+            int rc = ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &val);
+            if (g_verbose)
+                fprintf(stderr, "[u60-usb-headset] mixer switch \"%s\" -> 1 (rc=%d)\n", (const char *)info.id.name, rc);
+        } else if (info.type == SNDRV_CTL_ELEM_TYPE_INTEGER) {
+            /* Set Volume to ~85% of range */
+            long mn = info.value.integer.min;
+            long mx = info.value.integer.max;
+            long target = mn + ((mx - mn) * 85) / 100;
+            for (unsigned int c = 0; c < info.count && c < 8; c++)
+                val.value.integer.value[c] = target;
+            int rc = ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &val);
+            if (g_verbose)
+                fprintf(stderr, "[u60-usb-headset] mixer vol \"%s\" [%ld..%ld] -> %ld (rc=%d)\n",
+                        (const char *)info.id.name, mn, mx, target, rc);
+        }
+    }
+
+    free(ids);
+    close(fd);
 }
 
 static void write_status(bool connected, int card, const char *name) {
@@ -226,9 +287,14 @@ static bool is_call_active(char *state_out, size_t cap) {
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = '\0';
-    const char *p = strstr(buf, "\"state\":\"");
-    if (!p) return false;
-    p += 9;
+    const char *p = strstr(buf, "\"call_state\":\"");
+    if (p) {
+        p += 14;
+    } else {
+        p = strstr(buf, "\"state\":\"");
+        if (!p) return false;
+        p += 9;
+    }
     size_t i = 0;
     while (p[i] && p[i] != '"' && i + 1 < cap) {
         state_out[i] = p[i];
@@ -353,10 +419,47 @@ static int connect_pcm_sock(void) {
     return fd;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    bool test_tone = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) g_verbose = true;
+        else if (!strcmp(argv[i], "--test-tone")) { test_tone = true; g_verbose = true; }
+    }
+
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
+
+    if (test_tone) {
+        char cname[96] = "";
+        int card = find_usb_audio_card(cname, sizeof(cname));
+        if (card < 0) { fprintf(stderr, "[u60-usb-headset] No USB audio card found\n"); return 1; }
+        alsa_unmute_card(card);
+        char pdev[64];
+        snprintf(pdev, sizeof(pdev), "/dev/snd/pcmC%dD0p", card);
+        alsa_dev_t pb;
+        if (!alsa_open_pcm(pdev, false, &pb)) {
+            fprintf(stderr, "[u60-usb-headset] Failed to open %s (errno=%d)\n", pdev, errno);
+            return 1;
+        }
+        fprintf(stderr, "[u60-usb-headset] Playing 0.4s 440Hz beep on card%d (%s) rate=%u ch=%u\n",
+                card, cname, pb.rate, pb.channels);
+        unsigned int frames = (pb.rate * 20) / 1000;
+        int16_t buf[2048 * 2];
+        for (int f = 0; f < 20; f++) {
+            for (unsigned int i = 0; i < frames; i++) {
+                /* Simple triangle wave ~440 Hz, moderate volume */
+                unsigned int t = (unsigned int)f * frames + i;
+                unsigned int period = pb.rate / 440;
+                int16_t s = ((t % period) < (period / 2)) ? 5000 : -5000;
+                if (pb.channels == 2) { buf[i * 2] = s; buf[i * 2 + 1] = s; }
+                else buf[i] = s;
+            }
+            alsa_write_frames(&pb, buf, frames);
+        }
+        close(pb.fd);
+        return 0;
+    }
 
     write_status(false, -1, NULL);
 
@@ -370,6 +473,7 @@ int main(void) {
     while (!g_stop) {
         int card = find_usb_audio_card(card_name, sizeof(card_name));
         if (card != last_card) {
+            if (card >= 0) alsa_unmute_card(card);
             write_status(card >= 0, card, card_name);
             last_card = card;
         }
@@ -398,6 +502,10 @@ int main(void) {
         alsa_dev_t pb, cp;
         bool has_pb = alsa_open_pcm(pdev, false, &pb);
         bool has_cp = alsa_open_pcm(cdev, true, &cp);
+        if (g_verbose) {
+            fprintf(stderr, "[u60-usb-headset] Bridge active: card=%d state=%s pb=%d(%uHz/%uch) cp=%d(%uHz/%uch)\n",
+                    card, st, has_pb, pb.rate, pb.channels, has_cp, cp.rate, cp.channels);
+        }
         if (!has_pb && !has_cp) {
             close(sfd);
             sleep(1);
