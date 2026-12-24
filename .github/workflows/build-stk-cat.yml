@@ -1,0 +1,21 @@
+name: build-stk-cat
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile u60-stk-cat natively on ARM64 Alpine musl
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w alpine:3.21 sh -c '
+            apk add --no-cache gcc musl-dev linux-headers file >/dev/null
+            gcc -O2 -Wall -Wextra tools/u60-stk-cat.c -o u60-stk-cat
+            strip u60-stk-cat
+            file u60-stk-cat
+            ls -la u60-stk-cat
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: u60-stk-cat
+          path: u60-stk-cat
