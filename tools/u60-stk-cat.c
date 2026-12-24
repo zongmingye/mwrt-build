@@ -53,11 +53,12 @@
 #define STK_SOCK_PATH "/tmp/u60-stk-cat.sock"
 
 /* 3GPP TS 31.111 Proactive Command Types */
-#define STK_CMD_DISPLAY_TEXT 0x21
-#define STK_CMD_GET_INKEY    0x22
-#define STK_CMD_GET_INPUT    0x23
-#define STK_CMD_SELECT_ITEM  0x24
-#define STK_CMD_SETUP_MENU   0x25
+#define STK_CMD_DISPLAY_TEXT       0x21
+#define STK_CMD_GET_INKEY          0x22
+#define STK_CMD_GET_INPUT          0x23
+#define STK_CMD_SELECT_ITEM        0x24
+#define STK_CMD_SETUP_MENU         0x25
+#define STK_CMD_PROVIDE_LOCAL_INFO 0x26
 
 /* 3GPP TS 31.111 General Result Codes */
 #define STK_RES_OK              0x00
@@ -296,6 +297,12 @@ static bool parse_proactive_cmd(const uint8_t *raw, size_t raw_len, uint32_t ref
     return out->active;
 }
 
+static inline uint8_t to_swapped_bcd(int v) {
+    int hi = (v / 10) % 10;
+    int lo = v % 10;
+    return (uint8_t)((lo << 4) | hi);
+}
+
 /* -------------------- Terminal Response Builder -------------------- */
 static size_t build_tr(const stk_prompt_t *p, uint8_t result, const char *input,
                        uint8_t item_id, uint8_t *tr, size_t cap) {
@@ -311,7 +318,32 @@ static size_t build_tr(const stk_prompt_t *p, uint8_t result, const char *input,
     tr[pos++] = 0x83; tr[pos++] = 0x01; tr[pos++] = result;
 
     if (result == STK_RES_OK) {
-        if ((p->cmd_type == STK_CMD_GET_INPUT || p->cmd_type == STK_CMD_GET_INKEY) && input) {
+        if (p->cmd_type == STK_CMD_PROVIDE_LOCAL_INFO) {
+            if (p->cmd_qual == 0x03) {
+                /* 3GPP TS 31.111 8.39 Date-Time and Time Zone (Tag 0xA6, len 7) */
+                time_t now = time(NULL);
+                struct tm lt;
+                localtime_r(&now, &lt);
+                long gmtoff = lt.tm_gmtoff;
+                int quarters = (int)(gmtoff / 900);
+                int neg = (quarters < 0);
+                if (neg) quarters = -quarters;
+                uint8_t tz_bcd = to_swapped_bcd(quarters);
+                if (neg) tz_bcd |= 0x08; /* sign bit in bit 3 of low nibble */
+                tr[pos++] = 0xA6; tr[pos++] = 0x07;
+                tr[pos++] = to_swapped_bcd((lt.tm_year + 1900) % 100);
+                tr[pos++] = to_swapped_bcd(lt.tm_mon + 1);
+                tr[pos++] = to_swapped_bcd(lt.tm_mday);
+                tr[pos++] = to_swapped_bcd(lt.tm_hour);
+                tr[pos++] = to_swapped_bcd(lt.tm_min);
+                tr[pos++] = to_swapped_bcd(lt.tm_sec);
+                tr[pos++] = tz_bcd;
+            } else if (p->cmd_qual == 0x04) {
+                /* Language setting (Tag 0xAD, len 2): "zh" */
+                tr[pos++] = 0xAD; tr[pos++] = 0x02;
+                tr[pos++] = 'z'; tr[pos++] = 'h';
+            }
+        } else if ((p->cmd_type == STK_CMD_GET_INPUT || p->cmd_type == STK_CMD_GET_INKEY) && input) {
             size_t in_len = strlen(input);
             if (p->cmd_type == STK_CMD_GET_INKEY && p->yes_no) {
                 /* Yes/No response: DCS=0x04, 0x01=Yes, 0x00=No */
@@ -732,7 +764,7 @@ int main(int argc, char **argv) {
                     if (t == 0x50 && l >= 1) slot = q[3];
                     else if (t == 0x22 && l == 1) slot = q[3];
                     else if (t == 0x1D) is_end = true;
-                    else if (((t >= 0x10 && t <= 0x16) || (t >= 0x1E && t <= 0x24)) && l > 6) {
+                    else if (((t >= 0x10 && t <= 0x16) || (t >= 0x1E && t <= 0x24) || t == 0x4E) && l > 6) {
                         cmd_tlv_type = t;
                         cmd_tlv = q + 3;
                         cmd_tlv_len = l;
@@ -760,6 +792,11 @@ int main(int argc, char **argv) {
                                         next.min_len, next.max_len, next.hide_input, next.text);
                                 for (int k = 0; k < next.item_count; k++)
                                     fprintf(stderr, "    item[%u]: %s\n", next.item_ids[k], next.item_labels[k]);
+                            }
+                            if (next.cmd_type == STK_CMD_PROVIDE_LOCAL_INFO) {
+                                uint8_t res = (next.cmd_qual == 0x03 || next.cmd_qual == 0x04) ? STK_RES_OK : 0x30;
+                                qmi_cat_send_tr(&cat, &next, res, NULL, 0);
+                                continue;
                             }
                             if (next.cmd_type == STK_CMD_SETUP_MENU) {
                                 if (auto_menu_id > 0) {
