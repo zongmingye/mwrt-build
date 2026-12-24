@@ -127,11 +127,26 @@ jobs:
           chmod 0755 rootfs-overlay/etc/init.d/u60-stk-cat
           ln -snf ../init.d/u60-stk-cat rootfs-overlay/etc/rc.d/S92u60-stk-cat
 
-          # 2. Enable luci-app-openclash and tcpdump in OpenWrt config (no sngrep)
-          sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d' configs/u60-b31-stage5.config
+          # 1d. Install u60-iperf LAN speedtest backend + LuCI page
+          mkdir -p rootfs-overlay/usr/sbin rootfs-overlay/usr/libexec/rpcd \
+                   rootfs-overlay/usr/share/luci/menu.d rootfs-overlay/usr/share/rpcd/acl.d \
+                   rootfs-overlay/www/luci-static/resources/view/u60
+          cp ../self/tools/u60-iperf/u60-iperf-runner rootfs-overlay/usr/sbin/u60-iperf-runner
+          cp ../self/tools/u60-iperf/u60.iperf rootfs-overlay/usr/libexec/rpcd/u60.iperf
+          cp ../self/tools/u60-iperf/luci-app-u60-iperf.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-iperf.json
+          cp ../self/tools/u60-iperf/luci-app-u60-iperf-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-iperf.json
+          cp ../self/tools/u60-iperf/iperf.js rootfs-overlay/www/luci-static/resources/view/u60/iperf.js
+          chmod 0755 rootfs-overlay/usr/sbin/u60-iperf-runner rootfs-overlay/usr/libexec/rpcd/u60.iperf
+          chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-iperf.json \
+                     rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-iperf.json \
+                     rootfs-overlay/www/luci-static/resources/view/u60/iperf.js
+
+          # 2. Enable luci-app-openclash, tcpdump and iperf3 in OpenWrt config (no sngrep)
+          sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d; /CONFIG_PACKAGE_iperf3/d' configs/u60-b31-stage5.config
           cat >> configs/u60-b31-stage5.config <<'CFG'
           CONFIG_PACKAGE_luci-app-openclash=y
           CONFIG_PACKAGE_tcpdump=y
+          CONFIG_PACKAGE_iperf3=y
           CFG
 
           # 3. Download latest official MetaCubeX/mihomo (linux-arm64) + OpenClash symlinks
