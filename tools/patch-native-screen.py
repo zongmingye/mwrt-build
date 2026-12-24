@@ -152,13 +152,36 @@ static int stk_poll_read(ui_nav_t *nv, uint32_t now_ms)
 # 4. Add draw_sms_popup_modal() and draw_stk_modal() right before draw_qr_modal()
 draw_anchor = "static void draw_qr_modal(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th)"
 assert draw_anchor in s, "missing draw_qr_modal anchor"
-s = s.replace(draw_anchor, """static void draw_sms_popup_modal(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv,
+s = s.replace(draw_anchor, """static void extract_sms_code_fallback(const char *text, char *out, size_t cap)
+{
+    out[0] = '\\0';
+    if (!text || !*text || cap < 10) return;
+    if (!strstr(text, "验证码") && !strstr(text, "校验码") && !strstr(text, "动态码") &&
+        !strstr(text, "确认码") && !strstr(text, "口令") && !strstr(text, "code") && !strstr(text, "Code"))
+        return;
+    const char *p = text;
+    while (*p) {
+        if (*p >= '0' && *p <= '9') {
+            const char *st = p;
+            while (*p >= '0' && *p <= '9') p++;
+            size_t len = (size_t)(p - st);
+            if (len >= 4 && len <= 8 && len < cap) {
+                memcpy(out, st, len);
+                out[len] = '\\0';
+                return;
+            }
+        } else {
+            p++;
+        }
+    }
+}
+
+static void draw_sms_popup_modal(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv,
                                  uint32_t now_ms, const gfx_theme_t *th)
 {
-    (void)nv;
     gfx_set_offset(g, 0, 0);
     gfx_reset_clip(g);
-    gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 14), 205);
+    gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 14), 210);
     gfx_hit_clear(g);
     gfx_hit_add(g, 0, 0, GFX_W, GFX_H, ACT_SMS_POPUP_CLOSE, 0);
 
@@ -168,7 +191,9 @@ s = s.replace(draw_anchor, """static void draw_sms_popup_modal(gfx_ctx_t *g, con
     const u60_sms_t *m = (s->sms_n > 0) ? &s->sms[0] : NULL;
     const char *sender = (m && m->sender[0]) ? m->sender : (s->sms_latest_sender[0] ? s->sms_latest_sender : "新短信");
     const char *body   = (m && m->text[0]) ? m->text : (s->sms_latest_text[0] ? s->sms_latest_text : "正在读取最新短信内容...");
-    const char *code   = (m && m->code[0]) ? m->code : "";
+    char code_buf[16] = "";
+    if (m && m->code[0]) snprintf(code_buf, sizeof(code_buf), "%s", m->code);
+    else extract_sms_code_fallback(body, code_buf, sizeof(code_buf));
 
     gfx_text_vcenter(g, FONT_UI, 15, 26, 78, "收到新短信", th->accent, 255, ALIGN_LEFT);
     uint32_t rem_s = ms_before(now_ms, nv->sms_popup_until) ? ((nv->sms_popup_until - now_ms + 999) / 1000) : 0;
@@ -180,16 +205,15 @@ s = s.replace(draw_anchor, """static void draw_sms_popup_modal(gfx_ctx_t *g, con
     if (m && m->time[0])
         gfx_text_vcenter(g, FONT_UI, 11, 294, 104, m->time + (strlen(m->time) > 11 ? 11 : 0), th->txt_sub, 210, ALIGN_RIGHT);
 
-    int text_y = 126;
-    if (code[0]) {
-        gfx_round_rect(g, 22, 118, 276, 56, 14, RGB(12, 28, 56), 240, RGB(255, 204, 0), 220);
-        gfx_text_vcenter(g, FONT_UI, 11, 160, 131, "验证码", RGB(186, 230, 253), 230, ALIGN_CENTER);
-        gfx_text_vcenter(g, FONT_UI, 26, 160, 155, code, RGB(255, 214, 10), 255, ALIGN_CENTER);
-        text_y = 192;
+    int text_y = 130;
+    if (code_buf[0]) {
+        gfx_round_rect(g, 22, 120, 276, 56, 14, RGB(12, 28, 56), 240, RGB(255, 204, 0), 225);
+        gfx_text_vcenter(g, FONT_UI, 34, 160, 148, code_buf, RGB(255, 214, 10), 255, ALIGN_CENTER);
+        text_y = 194;
     }
 
     char wlines[10][128];
-    int max_lines = code[0] ? 7 : 9;
+    int max_lines = code_buf[0] ? 7 : 9;
     int nl = utf8_wrap_lines(body, FONT_UI, 13, 268, wlines, max_lines);
     for (int i = 0; i < nl; i++) {
         gfx_text_vcenter(g, FONT_UI, 13, 26, text_y + i * 22, wlines[i], th->txt_main, 240, ALIGN_LEFT);
@@ -380,6 +404,11 @@ s = s.replace(sms_wake_anchor, """                if (wake_sms) {
                         nv.sms_popup_until = ms_deadline(now, 22000);
                     }
                 }""", 1)
+
+# 7b. Clear stale SMS popup when entering sleep so manual wake never shows old SMS
+sleep_anchor = "    nv->pwr_sheet = 0;\n    nv->qr_modal = 0;"
+assert sleep_anchor in s, "missing enter_sleep_screen anchor"
+s = s.replace(sleep_anchor, "    nv->pwr_sheet = 0;\n    nv->qr_modal = 0;\n    nv->sms_popup_open = 0;", 1)
 
 # 8. Poll STK Unix socket in main loop + wake screen on incoming STK prompt + auto-expire SMS popup
 poll_anchor = "        struct pollfd pfds[6];\n        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1;"
