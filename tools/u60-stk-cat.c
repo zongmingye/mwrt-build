@@ -376,6 +376,31 @@ static int qmi_discover_cat(qmi_cat_t *m) {
     }
 }
 
+typedef struct {
+    size_t  len;
+    uint8_t data[4096];
+} queued_ind_t;
+
+static queued_ind_t g_ind_q[8];
+static int g_ind_q_head = 0, g_ind_q_tail = 0;
+
+static void enqueue_ind(const uint8_t *buf, size_t len) {
+    int next = (g_ind_q_tail + 1) % 8;
+    if (next == g_ind_q_head || len > sizeof(g_ind_q[0].data)) return;
+    memcpy(g_ind_q[g_ind_q_tail].data, buf, len);
+    g_ind_q[g_ind_q_tail].len = len;
+    g_ind_q_tail = next;
+}
+
+static bool dequeue_ind(uint8_t *buf, size_t *len_out) {
+    if (g_ind_q_head == g_ind_q_tail) return false;
+    size_t len = g_ind_q[g_ind_q_head].len;
+    memcpy(buf, g_ind_q[g_ind_q_head].data, len);
+    *len_out = len;
+    g_ind_q_head = (g_ind_q_head + 1) % 8;
+    return true;
+}
+
 static int qmi_send_req(qmi_cat_t *m, uint16_t msg_id, const uint8_t *payload, size_t len,
                         uint8_t *rx_out, size_t rx_cap, size_t *rx_len_out) {
     uint8_t tx[1024] = {0}, rx[4096];
@@ -397,6 +422,11 @@ static int qmi_send_req(qmi_cat_t *m, uint16_t msg_id, const uint8_t *payload, s
         socklen_t flen = sizeof(from);
         ssize_t n = recvfrom(m->fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
         if (n < 7 || from.sq_node != m->addr.sq_node || from.sq_port != m->addr.sq_port) continue;
+        if (rx[0] == 0x04) {
+            /* Preserve asynchronous QMI_CAT indications arriving before the 0x02 response! */
+            enqueue_ind(rx, (size_t)n);
+            continue;
+        }
         if (rx[0] != 0x02 || le16(rx + 1) != txn || le16(rx + 3) != msg_id) continue;
         size_t plen = (size_t)n - 7;
         if (rx_out && rx_len_out) {
@@ -647,15 +677,22 @@ int main(int argc, char **argv) {
         if (srv_fd >= 0) { srv_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = srv_fd, .events = POLLIN }; }
         if (cli_fd >= 0) { cli_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = cli_fd, .events = POLLIN }; }
 
-        int rc = poll(pfds, (nfds_t)nfds, 250);
+        bool have_queued = (g_ind_q_head != g_ind_q_tail);
+        int rc = have_queued ? 1 : poll(pfds, (nfds_t)nfds, 250);
         if (rc <= 0) continue;
 
-        /* 1. Incoming QMI_CAT Indication */
-        if (pfds[0].revents & POLLIN) {
+        /* 1. Incoming QMI_CAT Indication (queued or fresh) */
+        if (have_queued || (pfds[0].revents & POLLIN)) {
             uint8_t rx[4096];
-            struct sockaddr_qrtr from;
-            socklen_t flen = sizeof(from);
-            ssize_t n = recvfrom(cat.fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
+            ssize_t n = 0;
+            if (have_queued) {
+                size_t qlen = 0;
+                if (dequeue_ind(rx, &qlen)) n = (ssize_t)qlen;
+            } else {
+                struct sockaddr_qrtr from;
+                socklen_t flen = sizeof(from);
+                n = recvfrom(cat.fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
+            }
             if (g_verbose && n >= 7) {
                 fprintf(stderr, "[u60-stk-cat] RX QMI ctrl=0x%02x txn=0x%04x msg=0x%04x len=%zd\n",
                         rx[0], le16(rx + 1), le16(rx + 3), n);
