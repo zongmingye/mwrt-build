@@ -32,6 +32,7 @@
 #define QMI_CAT_EVENT_REPORT_IND     0x0001
 #define QMI_CAT_SEND_TR              0x0021
 #define QMI_CAT_SEND_ENVELOPE_CMD    0x0022
+#define QMI_CAT_GET_CACHED_CMD       0x0024
 #define QMI_CAT_GET_CONFIGURATION    0x002A
 #define QMI_CAT_SET_CONFIGURATION    0x002B
 
@@ -561,21 +562,28 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
     uint8_t resp[512];
     size_t rlen = 0;
 
-    /* QMI_CAT_GET_CONFIGURATION (0x002A) */
-    if (qmi_send_req(m, QMI_CAT_GET_CONFIGURATION, NULL, 0, resp, sizeof(resp), &rlen) == 0) {
-        fprintf(stderr, "[u60-stk-cat] GET_CONFIGURATION (%zu B):", rlen);
+    /* QMI_CAT_GET_CACHED_PROACTIVE_CMD (0x0024): TLV 0x01 = cmd_id (1=SetupMenu), TLV 0x10 = slot(1) */
+    uint8_t creq[10] = { 0x01, 0x01, 0x00, 0x01,  0x10, 0x01, 0x00, 0x01 };
+    if (qmi_send_req(m, QMI_CAT_GET_CACHED_CMD, creq, 8, resp, sizeof(resp), &rlen) == 0) {
         const uint8_t *q = resp;
         size_t rem = rlen;
         while (rem >= 3) {
             uint8_t t = q[0]; uint16_t l = le16(q + 1);
             if (3u + l > rem) break;
-            if (t != 0x02) {
-                fprintf(stderr, " TLV[0x%02x len=%u]=", t, l);
-                for (uint16_t i = 0; i < l && i < 40; i++) fprintf(stderr, "%02x", q[3 + i]);
+            if (t == 0x01 && l > 6) {
+                uint32_t ref_id = le32(q + 3);
+                uint16_t raw_len = le16(q + 7);
+                if (6u + raw_len <= l) {
+                    stk_prompt_t menu;
+                    if (parse_proactive_cmd(q + 9, raw_len, ref_id, 1, &menu)) {
+                        fprintf(stderr, "[u60-stk-cat] CACHED_SETUP_MENU: \"%s\" (%d items)\n", menu.text, menu.item_count);
+                        for (int k = 0; k < menu.item_count; k++)
+                            fprintf(stderr, "    item[%u (0x%02x)]: %s\n", menu.item_ids[k], menu.item_ids[k], menu.item_labels[k]);
+                    }
+                }
             }
             q += 3 + l; rem -= 3 + l;
         }
-        fprintf(stderr, "\n");
     }
 }
 
