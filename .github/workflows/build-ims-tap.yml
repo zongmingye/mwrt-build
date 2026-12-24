@@ -1,0 +1,22 @@
+name: build-ims-tap
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig (for aarch64-linux-musl cross-compile)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+      - name: Compile u60-ims-tap (aarch64-linux-musl dynamic)
+        run: |
+          zig cc -target aarch64-linux-musl -O2 -Wall -Wextra \
+            tools/u60-ims-tap.c -ldl -o u60-ims-tap
+          file u60-ims-tap
+          ls -la u60-ims-tap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: u60-ims-tap
+          path: u60-ims-tap
