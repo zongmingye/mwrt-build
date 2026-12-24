@@ -612,6 +612,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (auto_menu_id > 0) {
+        qmi_cat_select_menu(&cat, 1, (uint8_t)auto_menu_id);
+        auto_menu_id = 0;
+    }
+
     int srv_fd = setup_unix_server();
     int cli_fd = -1;
     stk_prompt_t cur = {0};
@@ -660,6 +665,11 @@ int main(int argc, char **argv) {
                     uint8_t t = q[0];
                     uint16_t l = le16(q + 1);
                     if (3u + l > rem) break;
+                    if (g_verbose) {
+                        fprintf(stderr, "  TLV[0x%02x len=%u] ", t, l);
+                        for (uint16_t k = 0; k < l && k < 24; k++) fprintf(stderr, "%02x", q[3 + k]);
+                        fprintf(stderr, "\n");
+                    }
                     if (t == 0x22 && l >= 1) slot = q[3];
                     else if (t == 0x1D) is_end = true;
                     else if ((t >= 0x10 && t <= 0x14) && l > 6) {
