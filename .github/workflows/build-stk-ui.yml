@@ -6,41 +6,36 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    container:
-      image: alpine:3.21
     steps:
-      - name: Install native aarch64-musl build deps
-        run: |
-          apk add --no-cache git python3 gcc musl-dev linux-headers freetype-dev freetype-static zlib-dev zlib-static libpng-dev libpng-static brotli-dev brotli-static bzip2-dev bzip2-static binutils bash
-
       - name: Checkout mwrt-build & upstream Mwrt-Mu5250
         run: |
           git clone --depth=1 https://github.com/zongmingye/mwrt-build.git self
           git clone --depth=1 https://github.com/Jack-bin183/Mwrt-Mu5250.git src
 
-      - name: Patch ui_main.c and build u60-stk-cat + u60-screen-ui
+      - name: Patch ui_main.c and build static aarch64-musl binaries in Alpine
         run: |
-          set -euo pipefail
-          python3 self/tools/patch-native-screen.py src/native-screen/src/ui_main.c
           mkdir -p out
+          docker run --rm -v "$PWD:/work" -w /work alpine:3.21 sh -exc '
+            apk add --no-cache python3 gcc musl-dev linux-headers freetype-dev freetype-static zlib-dev zlib-static libpng-dev libpng-static brotli-dev brotli-static bzip2-dev bzip2-static binutils
+            python3 self/tools/patch-native-screen.py src/native-screen/src/ui_main.c
 
-          # 1. Build u60-stk-cat (static musl aarch64)
-          gcc -std=c11 -O2 -static -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE \
-            self/tools/u60-stk-cat.c -o out/u60-stk-cat
-          strip out/u60-stk-cat
+            # 1. Build u60-stk-cat (static musl aarch64)
+            gcc -std=c11 -O2 -static -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE \
+              self/tools/u60-stk-cat.c -o out/u60-stk-cat
+            strip out/u60-stk-cat
 
-          # 2. Build u60-screen-ui (static musl aarch64 or dynamic libc+libz)
-          CFLAGS="-std=c11 -O2 -fno-pie -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -Isrc/native-screen/include -I/usr/include/freetype2"
-          OBJS=""
-          for s in backlight drm_disp json key_input qrcodegen touch_input gfx state ui_main; do
-            gcc $CFLAGS -c "src/native-screen/src/${s}.c" -o "/tmp/${s}.o"
-            OBJS="$OBJS /tmp/${s}.o"
-          done
-          gcc -O2 -static $OBJS -Wl,--gc-sections -lfreetype -lpng -lbrotlidec -lbrotlicommon -lbz2 -lz -lm -o out/u60-screen-ui
-          strip out/u60-screen-ui
-          ls -lh out/
-          sha256sum out/* > out/SHA256SUMS
-          cat out/SHA256SUMS
+            # 2. Build u60-screen-ui (static musl aarch64)
+            CFLAGS="-std=c11 -O2 -fno-pie -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -Isrc/native-screen/include -I/usr/include/freetype2"
+            OBJS=""
+            for s in backlight drm_disp json key_input qrcodegen touch_input gfx state ui_main; do
+              gcc $CFLAGS -c "src/native-screen/src/${s}.c" -o "/tmp/${s}.o"
+              OBJS="$OBJS /tmp/${s}.o"
+            done
+            gcc -O2 -static $OBJS -Wl,--gc-sections -lfreetype -lpng -lbrotlidec -lbrotlicommon -lbz2 -lz -lm -o out/u60-screen-ui
+            strip out/u60-screen-ui
+            ls -lh out/
+            (cd out && sha256sum u60-stk-cat u60-screen-ui > SHA256SUMS && cat SHA256SUMS)
+          '
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
