@@ -27,12 +27,9 @@ bt_dts = """&uart1 {
 \t\treg = <0x0 0x0098c000 0x0 0x4000>;
 \t\tclock-names = "se";
 \t\tclocks = <&gcc GCC_QUPV3_WRAP0_S3_CLK>;
-\t\tinterrupts-extended = <&intc GIC_SPI 340 IRQ_TYPE_LEVEL_HIGH>,
-\t\t\t\t      <&tlmm 55 IRQ_TYPE_EDGE_FALLING>;
-\t\tinterrupt-names = "core", "wakeup";
-\t\tpinctrl-names = "default", "sleep";
+\t\tinterrupts = <GIC_SPI 340 IRQ_TYPE_LEVEL_HIGH>;
+\t\tpinctrl-names = "default";
 \t\tpinctrl-0 = <&qupv3_se3_bt_active>;
-\t\tpinctrl-1 = <&qupv3_se3_bt_sleep>;
 \t\tstatus = "okay";
 
 \t\tbluetooth {
