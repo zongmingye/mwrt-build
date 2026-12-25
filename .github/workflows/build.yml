@@ -136,11 +136,13 @@ jobs:
               ln -snf /firmware/image/hmtnv20.b2c   /proc/1/root/lib/firmware/qca/hmtnv20.b2c   2>/dev/null || true
               (
                   sleep 2
-                  if [ ! -d /sys/class/bluetooth/hci0 ] && [ -e /sys/bus/platform/drivers/qcom_geni_serial/98c000.serial ]; then
-                      echo 98c000.serial > /sys/bus/platform/drivers/qcom_geni_serial/unbind 2>/dev/null || true
-                      sleep 1
-                      echo 98c000.serial > /sys/bus/platform/drivers/qcom_geni_serial/bind 2>/dev/null || true
-                      sleep 2
+                  if ! bluetoothctl show 2>/dev/null | grep -q "Controller "; then
+                      if [ -e /sys/bus/platform/drivers/qcom_geni_serial/98c000.serial ]; then
+                          echo 98c000.serial > /sys/bus/platform/drivers/qcom_geni_serial/unbind 2>/dev/null || true
+                          sleep 1
+                          echo 98c000.serial > /sys/bus/platform/drivers/qcom_geni_serial/bind 2>/dev/null || true
+                          sleep 3
+                      fi
                   fi
                   /usr/sbin/u60-bt-ctl status >/dev/null 2>&1
               ) &
