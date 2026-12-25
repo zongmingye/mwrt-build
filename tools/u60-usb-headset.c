@@ -34,11 +34,74 @@
 
 #define VOICE_PCM_SOCK   "/tmp/u60-voice-pcm.sock"
 #define VOICE_STATE_JSON "/tmp/u60-voice-state.json"
+#define BT_STATE_JSON    "/tmp/u60-bt-state.json"
 #define HS_STATUS_FILE   "/tmp/u60-usb-headset.status"
 
 #define VOICE_RATE       16000
 #define VOICE_FRAME_SAMP 320    /* 20 ms @ 16 kHz */
 #define VOICE_FRAME_BYTE (VOICE_FRAME_SAMP * 2)
+
+#ifndef AF_BLUETOOTH
+#define AF_BLUETOOTH     31
+#endif
+#define BTPROTO_SCO      2
+#define BTPROTO_RFCOMM   3
+
+typedef struct { uint8_t b[6]; } __attribute__((packed)) bt_bdaddr_t;
+struct bt_sockaddr_sco { sa_family_t sco_family; bt_bdaddr_t sco_bdaddr; };
+struct bt_sockaddr_rc  { sa_family_t rc_family;  bt_bdaddr_t rc_bdaddr; uint8_t rc_channel; };
+
+static bool parse_bdaddr(const char *str, bt_bdaddr_t *out) {
+    unsigned int v[6];
+    if (!str || sscanf(str, "%x:%x:%x:%x:%x:%x", &v[5], &v[4], &v[3], &v[2], &v[1], &v[0]) != 6)
+        return false;
+    for (int i = 0; i < 6; i++) out->b[i] = (uint8_t)v[i];
+    return true;
+}
+
+static bool find_bt_headset(char *mac_out, size_t mcap, char *name_out, size_t ncap) {
+    if (mcap) mac_out[0] = '\0';
+    if (ncap) name_out[0] = '\0';
+    FILE *f = fopen(BT_STATE_JSON, "r");
+    if (!f) return false;
+    char buf[2048] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    const char *p = strstr(buf, "\"connected_mac\":\"");
+    if (!p) return false;
+    p += 17;
+    size_t i = 0;
+    while (p[i] && p[i] != '"' && i + 1 < mcap) { mac_out[i] = p[i]; i++; }
+    mac_out[i] = '\0';
+    if (strlen(mac_out) != 17) { mac_out[0] = '\0'; return false; }
+
+    const char *q = strstr(buf, "\"connected_name\":\"");
+    if (q && ncap) {
+        q += 18;
+        size_t j = 0;
+        while (q[j] && q[j] != '"' && j + 1 < ncap) { name_out[j] = q[j]; j++; }
+        name_out[j] = '\0';
+    }
+    if (ncap && !name_out[0]) snprintf(name_out, ncap, "%s", mac_out);
+    return true;
+}
+
+static void write_status_ex(const char *mode, int card, const char *mac, const char *name) {
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", HS_STATUS_FILE);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    if (mode && !strcmp(mode, "usb"))
+        fprintf(f, "connected=1\nmode=usb\ncard=%d\nname=%s\n", card, name ? name : "USB Headset");
+    else if (mode && !strcmp(mode, "bt"))
+        fprintf(f, "connected=1\nmode=bt\nmac=%s\nname=%s\n", mac ? mac : "", name ? name : "Bluetooth Headset");
+    else
+        fprintf(f, "connected=0\nmode=none\n");
+    fclose(f);
+    rename(tmp, HS_STATUS_FILE);
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static bool g_verbose = false;
@@ -405,6 +468,154 @@ static void *capture_thread(void *arg) {
     return NULL;
 }
 
+/* -------------------- Bluetooth HFP AG RFCOMM Listener Thread -------------------- */
+static void *hfp_rfcomm_thread(void *arg) {
+    (void)arg;
+    while (!g_stop) {
+        int srv = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
+        if (srv < 0) { sleep(5); continue; }
+        struct bt_sockaddr_rc sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.rc_family = AF_BLUETOOTH;
+        sa.rc_channel = 1;
+        if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(srv, 1) < 0) {
+            close(srv);
+            sleep(5);
+            continue;
+        }
+        while (!g_stop) {
+            struct pollfd p = { .fd = srv, .events = POLLIN };
+            if (poll(&p, 1, 1000) <= 0) continue;
+            int cfd = accept(srv, NULL, NULL);
+            if (cfd < 0) continue;
+            if (g_verbose) fprintf(stderr, "[u60-usb-headset] HFP RFCOMM client connected\n");
+            char buf[256];
+            while (!g_stop) {
+                struct pollfd cp = { .fd = cfd, .events = POLLIN };
+                int pr = poll(&cp, 1, 500);
+                if (pr == 0) continue;
+                if (pr < 0) break;
+                ssize_t r = read(cfd, buf, sizeof(buf) - 1);
+                if (r <= 0) break;
+                buf[r] = '\0';
+                const char *resp = "\r\nOK\r\n";
+                if (strstr(buf, "AT+BRSF="))      resp = "\r\n+BRSF: 20\r\n\r\nOK\r\n";
+                else if (strstr(buf, "AT+CIND=?")) resp = "\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3))\r\n\r\nOK\r\n";
+                else if (strstr(buf, "AT+CIND?"))  resp = "\r\n+CIND: 1,0,0\r\n\r\nOK\r\n";
+                else if (strstr(buf, "AT+CHLD=?")) resp = "\r\n+CHLD: (0,1,2)\r\n\r\nOK\r\n";
+                else if (strstr(buf, "ATA")) {
+                    (void)system("/usr/libexec/u60-voiced ctl '{\"cmd\":\"answer\"}' >/dev/null 2>&1");
+                } else if (strstr(buf, "AT+CHUP")) {
+                    (void)system("/usr/libexec/u60-voiced ctl '{\"cmd\":\"hangup\"}' >/dev/null 2>&1");
+                }
+                (void)send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            }
+            close(cfd);
+        }
+        close(srv);
+    }
+    return NULL;
+}
+
+typedef struct {
+    int           sco_fd;
+    int           pcm_fd;
+    volatile bool run;
+} bt_cap_ctx_t;
+
+static void *bt_sco_capture_thread(void *arg) {
+    bt_cap_ctx_t *ctx = (bt_cap_ctx_t *)arg;
+    int16_t in8k[160];
+    int16_t out16k[VOICE_FRAME_SAMP];
+    int16_t prev_s = 0;
+
+    while (ctx->run && !g_stop) {
+        struct pollfd p = { .fd = ctx->sco_fd, .events = POLLIN };
+        int pr = poll(&p, 1, 200);
+        if (pr <= 0) continue;
+        ssize_t r = recv(ctx->sco_fd, in8k, sizeof(in8k), 0);
+        if (r <= 0) break;
+        int ns = (int)(r / 2);
+        if (ns > 160) ns = 160;
+        for (int i = 0; i < ns; i++) {
+            int16_t cur = in8k[i];
+            out16k[i * 2]     = (int16_t)(((int32_t)prev_s + cur) / 2);
+            out16k[i * 2 + 1] = cur;
+            prev_s = cur;
+        }
+        if (ns > 0)
+            (void)send(ctx->pcm_fd, out16k, (size_t)(ns * 2 * 2), MSG_NOSIGNAL);
+    }
+    return NULL;
+}
+
+static void run_bt_sco_bridge(const char *bt_mac, int pcm_fd) {
+    bt_bdaddr_t bd;
+    if (!parse_bdaddr(bt_mac, &bd)) return;
+
+    int sco = socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_SCO);
+    if (sco < 0) return;
+
+    struct bt_sockaddr_sco sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sco_family = AF_BLUETOOTH;
+    sa.sco_bdaddr = bd;
+    if (connect(sco, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        if (g_verbose) fprintf(stderr, "[u60-usb-headset] BT SCO connect %s failed (errno=%d)\n", bt_mac, errno);
+        close(sco);
+        return;
+    }
+    if (g_verbose) fprintf(stderr, "[u60-usb-headset] BT SCO bridge active with %s\n", bt_mac);
+
+    bt_cap_ctx_t bctx = { .sco_fd = sco, .pcm_fd = pcm_fd, .run = true };
+    pthread_t btid;
+    bool btid_ok = (pthread_create(&btid, NULL, bt_sco_capture_thread, &bctx) == 0);
+
+    int16_t in16k[VOICE_FRAME_SAMP];
+    int16_t out8k[VOICE_FRAME_SAMP / 2];
+    char st[32], cname[64], cur_mac[32], cur_name[64];
+
+    while (!g_stop) {
+        struct pollfd p = { .fd = pcm_fd, .events = POLLIN };
+        int pr = poll(&p, 1, 300);
+        if (pr == 0) {
+            /* Auto-switch to USB if Type-C headset gets plugged in, or stop if call/BT ends */
+            if (!is_call_active(st, sizeof(st)) || find_usb_audio_card(cname, sizeof(cname)) >= 0 ||
+                !find_bt_headset(cur_mac, sizeof(cur_mac), cur_name, sizeof(cur_name)))
+                break;
+            continue;
+        }
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+
+        size_t got = 0;
+        while (got < sizeof(in16k)) {
+            ssize_t r = read(pcm_fd, ((uint8_t *)in16k) + got, sizeof(in16k) - got);
+            if (r <= 0) { got = 0; break; }
+            got += (size_t)r;
+        }
+        if (got < sizeof(in16k)) break;
+
+        /* 16 kHz -> 8 kHz 2:1 downsample to CVSD SCO */
+        for (int i = 0; i < VOICE_FRAME_SAMP / 2; i++)
+            out8k[i] = (int16_t)(((int32_t)in16k[i * 2] + in16k[i * 2 + 1]) / 2);
+
+        /* Send in 48-byte SCO MTU chunks (or full frame) */
+        const uint8_t *ptr = (const uint8_t *)out8k;
+        size_t rem = sizeof(out8k);
+        while (rem > 0) {
+            size_t chunk = rem > 48 ? 48 : rem;
+            if (send(sco, ptr, chunk, MSG_NOSIGNAL) <= 0) { rem = 1; break; }
+            ptr += chunk;
+            rem -= chunk;
+        }
+        if (rem > 0) break;
+    }
+
+    bctx.run = false;
+    if (btid_ok) pthread_join(btid, NULL);
+    close(sco);
+}
+
 static int connect_pcm_sock(void) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
@@ -461,23 +672,44 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    write_status(false, -1, NULL);
+    write_status_ex("none", -1, NULL, NULL);
 
-    pthread_t hid_tid;
+    pthread_t hid_tid, hfp_tid;
     if (pthread_create(&hid_tid, NULL, hid_button_thread, NULL) == 0)
         pthread_detach(hid_tid);
+    if (pthread_create(&hfp_tid, NULL, hfp_rfcomm_thread, NULL) == 0)
+        pthread_detach(hfp_tid);
 
+    int last_mode = 0; /* 0=none, 1=usb, 2=bt */
     int last_card = -1;
+    char last_mac[32] = "";
     char card_name[96] = "";
+    char bt_mac[32] = "", bt_name[96] = "";
 
     while (!g_stop) {
         int card = find_usb_audio_card(card_name, sizeof(card_name));
-        if (card != last_card) {
-            if (card >= 0) alsa_unmute_card(card);
-            write_status(card >= 0, card, card_name);
-            last_card = card;
+        bool has_bt = (card < 0) && find_bt_headset(bt_mac, sizeof(bt_mac), bt_name, sizeof(bt_name));
+        int cur_mode = (card >= 0) ? 1 : (has_bt ? 2 : 0);
+
+        if (cur_mode != last_mode || (cur_mode == 1 && card != last_card) ||
+            (cur_mode == 2 && strcmp(bt_mac, last_mac) != 0)) {
+            if (cur_mode == 1) {
+                alsa_unmute_card(card);
+                write_status_ex("usb", card, NULL, card_name);
+                last_card = card;
+                last_mac[0] = '\0';
+            } else if (cur_mode == 2) {
+                write_status_ex("bt", -1, bt_mac, bt_name);
+                snprintf(last_mac, sizeof(last_mac), "%s", bt_mac);
+                last_card = -1;
+            } else {
+                write_status_ex("none", -1, NULL, NULL);
+                last_card = -1;
+                last_mac[0] = '\0';
+            }
+            last_mode = cur_mode;
         }
-        if (card < 0) {
+        if (cur_mode == 0) {
             sleep(1);
             continue;
         }
@@ -488,9 +720,16 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        /* Call is active and USB headset is present -> start duplex audio bridge */
+        /* Call is active and USB or BT headset is present -> start duplex audio bridge */
         int sfd = connect_pcm_sock();
         if (sfd < 0) {
+            usleep(300000);
+            continue;
+        }
+
+        if (cur_mode == 2) {
+            run_bt_sco_bridge(bt_mac, sfd);
+            close(sfd);
             usleep(300000);
             continue;
         }
@@ -583,6 +822,6 @@ int main(int argc, char **argv) {
         close(sfd);
     }
 
-    write_status(false, -1, NULL);
+    write_status_ex("none", -1, NULL, NULL);
     return 0;
 }
