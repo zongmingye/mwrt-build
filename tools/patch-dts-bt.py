@@ -58,25 +58,25 @@ bt_pins = """&tlmm {
 \tqupv3_se3_bt_active: qupv3-se3-bt-active-state {
 \t\tcts-pins {
 \t\t\tpins = "gpio52";
-\t\t\tfunction = "qup_se3_l0";
+\t\t\tfunction = "qup_se3";
 \t\t\tdrive-strength = <2>;
 \t\t\tbias-disable;
 \t\t};
 \t\trts-pins {
 \t\t\tpins = "gpio53";
-\t\t\tfunction = "qup_se3_l1";
+\t\t\tfunction = "qup_se3";
 \t\t\tdrive-strength = <2>;
 \t\t\tbias-pull-down;
 \t\t};
 \t\ttx-pins {
 \t\t\tpins = "gpio54";
-\t\t\tfunction = "qup_se3_l2";
+\t\t\tfunction = "qup_se3";
 \t\t\tdrive-strength = <2>;
 \t\t\tbias-pull-up;
 \t\t};
 \t\trx-pins {
 \t\t\tpins = "gpio55";
-\t\t\tfunction = "qup_se3_l3";
+\t\t\tfunction = "qup_se3";
 \t\t\tdrive-strength = <2>;
 \t\t\tbias-disable;
 \t\t};
@@ -85,19 +85,19 @@ bt_pins = """&tlmm {
 \tqupv3_se3_bt_sleep: qupv3-se3-bt-sleep-state {
 \t\tcts-pins {
 \t\t\tpins = "gpio52";
-\t\t\tfunction = "qup_se3_l0";
+\t\t\tfunction = "qup_se3";
 \t\t\tdrive-strength = <2>;
 \t\t\tbias-disable;
 \t\t};
 \t\trts-pins {
 \t\t\tpins = "gpio53";
-\t\t\tfunction = "qup_se3_l1";
+\t\t\tfunction = "qup_se3";
 \t\t\tdrive-strength = <2>;
 \t\t\tbias-pull-down;
 \t\t};
 \t\ttx-pins {
 \t\t\tpins = "gpio54";
-\t\t\tfunction = "qup_se3_l2";
+\t\t\tfunction = "qup_se3";
 \t\t\tdrive-strength = <2>;
 \t\t\tbias-pull-up;
 \t\t};
