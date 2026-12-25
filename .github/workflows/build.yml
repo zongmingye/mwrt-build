@@ -152,10 +152,10 @@ jobs:
           ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/S93u60-usb-headset
           ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/K10u60-usb-headset
 
-          # 1d. Install u60-iperf LAN speedtest backend + LuCI page
+          # 1d. Install u60-iperf LAN speedtest + u60-pcap (tcpdump-full LuCI) + u60-weather-ctl + u60-clash-ctl
           mkdir -p rootfs-overlay/usr/sbin rootfs-overlay/usr/libexec/rpcd \
                    rootfs-overlay/usr/share/luci/menu.d rootfs-overlay/usr/share/rpcd/acl.d \
-                   rootfs-overlay/www/luci-static/resources/view/u60
+                   rootfs-overlay/www/luci-static/resources/view/u60 rootfs-overlay/www/cgi-bin
           cp ../self/tools/u60-iperf/u60-iperf-runner rootfs-overlay/usr/sbin/u60-iperf-runner
           cp ../self/tools/u60-iperf/u60.iperf rootfs-overlay/usr/libexec/rpcd/u60.iperf
           cp ../self/tools/u60-iperf/luci-app-u60-iperf.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-iperf.json
@@ -165,6 +165,37 @@ jobs:
           chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-iperf.json \
                      rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-iperf.json \
                      rootfs-overlay/www/luci-static/resources/view/u60/iperf.js
+
+          cp ../self/tools/u60-pcap/u60-pcap-runner rootfs-overlay/usr/sbin/u60-pcap-runner
+          cp ../self/tools/u60-pcap/u60.pcap rootfs-overlay/usr/libexec/rpcd/u60.pcap
+          cp ../self/tools/u60-pcap/u60-pcap-dl rootfs-overlay/www/cgi-bin/u60-pcap-dl
+          cp ../self/tools/u60-pcap/luci-app-u60-pcap.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-pcap.json
+          cp ../self/tools/u60-pcap/luci-app-u60-pcap-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-pcap.json
+          cp ../self/tools/u60-pcap/pcap.js rootfs-overlay/www/luci-static/resources/view/u60/pcap.js
+          chmod 0755 rootfs-overlay/usr/sbin/u60-pcap-runner rootfs-overlay/usr/libexec/rpcd/u60.pcap rootfs-overlay/www/cgi-bin/u60-pcap-dl
+          chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-pcap.json \
+                     rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-pcap.json \
+                     rootfs-overlay/www/luci-static/resources/view/u60/pcap.js
+
+          cp ../self/tools/u60-weather-ctl rootfs-overlay/usr/sbin/u60-weather-ctl
+          cp ../self/tools/u60-clash-ctl rootfs-overlay/usr/sbin/u60-clash-ctl
+          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-clash-ctl
+          cat > rootfs-overlay/etc/init.d/u60-weather <<'WXINIT'
+          #!/bin/sh /etc/rc.common
+          START=94
+          STOP=10
+          USE_PROCD=1
+
+          start_service() {
+              procd_open_instance
+              procd_set_param command /usr/sbin/u60-weather-ctl daemon
+              procd_set_param respawn 3600 10 5
+              procd_close_instance
+          }
+          WXINIT
+          chmod 0755 rootfs-overlay/etc/init.d/u60-weather
+          ln -snf ../init.d/u60-weather rootfs-overlay/etc/rc.d/S94u60-weather
+          ln -snf ../init.d/u60-weather rootfs-overlay/etc/rc.d/K10u60-weather
 
           # 2. Enable luci-app-openclash, tcpdump and iperf3 in OpenWrt config (no sngrep)
           sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d; /CONFIG_PACKAGE_iperf3/d' configs/u60-b31-stage5.config
@@ -255,7 +286,7 @@ jobs:
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
           # Verify all custom features are present & zero Bluetooth config leaked
-          for sym in SUB_STK SUB_DIALER ACT_STK_MENU_SEL ACT_STK_PAGE ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+          for sym in SUB_CLASH SUB_WEATHER SUB_STK SUB_DIALER ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_CLASH_MODE ACT_CLASH_NODE ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
           done
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
@@ -291,6 +322,14 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-iperf-runner$' || { echo "missing u60-iperf-runner in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.iperf$' || { echo "missing u60.iperf in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/iperf.js$' || { echo "missing iperf.js in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-pcap-runner$' || { echo "missing u60-pcap-runner in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.pcap$' || { echo "missing u60.pcap in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/www/cgi-bin/u60-pcap-dl$' || { echo "missing u60-pcap-dl in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' || { echo "missing pcap.js in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-weather-ctl$' || { echo "missing u60-weather-ctl in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-clash-ctl$' || { echo "missing u60-clash-ctl in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S94u60-weather$' || { echo "missing S94u60-weather in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-weather$' || { echo "missing K10u60-weather in installer"; exit 1; }
           if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd'; then echo "unexpected Bluetooth files in installer"; exit 1; fi
           echo "[OK] Verified all built-in tools (Mihomo, OpenClash, tcpdump-full, u60-ims-tap, u60-stk-cat + STK UI, u60-usb-headset, iperf3 + LuCI) and zero Bluetooth bloat!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
