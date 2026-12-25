@@ -1,0 +1,174 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+const STATE_FILE = '/tmp/u60-clash.state';
+
+function shell_quote(s) {
+	return "'" + replace(s ?? '', "'", "'\\''") + "'";
+}
+
+function url_encode(s) {
+	let out = '';
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+		    c == 45 || c == 46 || c == 95 || c == 126) {
+			out += chr(c);
+		} else {
+			out += sprintf('%%%02X', c);
+		}
+	}
+	return out;
+}
+
+function uci_get(key, def) {
+	let p = fs.popen('uci -q get ' + shell_quote(key) + ' 2>/dev/null', 'r');
+	if (!p) return def;
+	let v = trim(p.read('all') ?? '');
+	p.close();
+	return length(v) > 0 ? v : def;
+}
+
+function clash_api(method, path, body) {
+	let port = uci_get('openclash.config.cn_port', '9090');
+	let secret = uci_get('openclash.config.dashboard_password', '');
+	let cmd = sprintf('curl -fsS --max-time 3 -X %s', method);
+	if (length(secret) > 0)
+		cmd += ' -H ' + shell_quote('Authorization: Bearer ' + secret);
+	if (body != null)
+		cmd += ' -H "Content-Type: application/json" -d ' + shell_quote(sprintf('%J', body));
+	cmd += ' ' + shell_quote(sprintf('http://127.0.0.1:%s%s', port, path)) + ' 2>/dev/null';
+	let p = fs.popen(cmd, 'r');
+	if (!p) return null;
+	let raw = p.read('all');
+	let rc = p.close();
+	if (rc != 0) return null;
+	if (!raw || length(trim(raw)) == 0) return {};
+	try { return json(raw); } catch (e) { return {}; }
+}
+
+function write_state(lines) {
+	fs.writefile(STATE_FILE + '.tmp', join('\n', lines) + '\n');
+	fs.rename(STATE_FILE + '.tmp', STATE_FILE);
+}
+
+function sanitize_val(s) {
+	return replace(s ?? '', /[\r\n|\t]/g, ' ');
+}
+
+function last_delay(pobj) {
+	if (!pobj || !pobj.history || length(pobj.history) == 0) return 0;
+	let h = pobj.history[length(pobj.history) - 1];
+	return int(h?.delay ?? 0);
+}
+
+function refresh_state() {
+	let port = uci_get('openclash.config.cn_port', '9090');
+	let uci_mode = uci_get('openclash.config.proxy_mode', 'rule');
+	let now = localtime();
+	let upd = sprintf('%02d:%02d', now.hour, now.min);
+
+	let cfg = clash_api('GET', '/configs', null);
+	if (!cfg) {
+		write_state([
+			'running=0',
+			'mode=' + lc(uci_mode),
+			'port=' + port,
+			'updated=' + upd,
+			'groups=0'
+		]);
+		return 0;
+	}
+
+	let mode = lc(cfg.mode ?? uci_mode);
+	let prx = clash_api('GET', '/proxies', null);
+	let pmap = prx?.proxies ?? {};
+
+	let selectors = [];
+	let others = [];
+	let global_grp = null;
+
+	for (let name, obj in pmap) {
+		if (!obj || !obj.all || length(obj.all) == 0) continue;
+		let t = obj.type ?? '';
+		if (name == 'GLOBAL') {
+			global_grp = { name: name, obj: obj };
+		} else if (t == 'Selector') {
+			push(selectors, { name: name, obj: obj });
+		} else if (t == 'URLTest' || t == 'Fallback' || t == 'LoadBalance') {
+			push(others, { name: name, obj: obj });
+		}
+	}
+	sort(selectors, (a, b) => a.name < b.name ? -1 : (a.name > b.name ? 1 : 0));
+	sort(others, (a, b) => a.name < b.name ? -1 : (a.name > b.name ? 1 : 0));
+
+	let groups = [];
+	for (let g in selectors) push(groups, g);
+	if (global_grp) push(groups, global_grp);
+	for (let g in others) push(groups, g);
+	if (length(groups) > 8) groups = slice(groups, 0, 8);
+
+	let lines = [
+		'running=1',
+		'mode=' + mode,
+		'port=' + port,
+		'updated=' + upd,
+		sprintf('groups=%d', length(groups))
+	];
+
+	for (let i = 0; i < length(groups); i++) {
+		let gname = groups[i].name;
+		let gobj  = groups[i].obj;
+		let cur   = gobj.now ?? '';
+		let delay = last_delay(pmap[cur]);
+		let gtype = (gobj.type == 'Selector' || gname == 'GLOBAL') ? 'sel' : 'auto';
+		let nodes = [];
+		let all = gobj.all ?? [];
+		let lim = length(all) > 24 ? 24 : length(all);
+		for (let k = 0; k < lim; k++) {
+			let n = all[k];
+			let d = last_delay(pmap[n]);
+			push(nodes, sanitize_val(n) + (d > 0 ? sprintf(' (%dms)', d) : ''));
+		}
+		/* Format: g<i>=<type>|<group_name>|<current_node>|<delay_ms>|<node1>\t<node2>... */
+		push(lines, sprintf('g%d=%s|%s|%s|%d|%s',
+			i, gtype, sanitize_val(gname), sanitize_val(cur), delay, join('\t', nodes)));
+	}
+
+	write_state(lines);
+	return 0;
+}
+
+let cmd = ARGV[0] ?? 'status';
+
+if (cmd == 'status') {
+	exit(refresh_state());
+} else if (cmd == 'mode') {
+	let m = lc(trim(ARGV[1] ?? 'rule'));
+	if (m != 'direct' && m != 'rule' && m != 'global') m = 'rule';
+	clash_api('PATCH', '/configs', { mode: m });
+	system('uci set openclash.config.proxy_mode=' + shell_quote(m) + ' && uci commit openclash');
+	sleep(200);
+	exit(refresh_state());
+} else if (cmd == 'select') {
+	let grp  = ARGV[1] ?? '';
+	let node = ARGV[2] ?? '';
+	/* Strip trailing " (123ms)" delay tag if present */
+	node = replace(node, / \(\d+ms\)$/, '');
+	if (length(grp) > 0 && length(node) > 0) {
+		clash_api('PUT', '/proxies/' + url_encode(grp), { name: node });
+		sleep(200);
+	}
+	exit(refresh_state());
+} else if (cmd == 'toggle') {
+	let cfg = clash_api('GET', '/configs', null);
+	if (cfg) {
+		system('uci set openclash.config.enable=0 && uci commit openclash && /etc/init.d/openclash stop >/dev/null 2>&1');
+	} else {
+		system('uci set openclash.config.enable=1 && uci commit openclash && /etc/init.d/openclash restart >/dev/null 2>&1');
+	}
+	sleep(1500);
+	exit(refresh_state());
+}
