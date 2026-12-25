@@ -1,0 +1,139 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-3.0-or-later
+// u60-bt-ctl: Lightweight BlueZ controller & JSON state publisher for U60 Pro touchscreen
+
+import * as fs from 'fs';
+
+const STATE_FILE = '/tmp/u60-bt-state.json';
+const SCAN_FLAG  = '/tmp/u60-bt-scanning';
+
+function sh(cmd) {
+	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!p) return '';
+	let out = p.read('all') ?? '';
+	p.close();
+	return out;
+}
+
+function write_json_atomic(path, obj) {
+	let tmp = path + '.tmp.' + int(fs.readlink('/proc/self') ?? 0);
+	fs.writefile(tmp, sprintf('%J\n', obj));
+	fs.rename(tmp, path);
+}
+
+function valid_mac(m) {
+	return match(m ?? '', /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/) != null;
+}
+
+function collect_status() {
+	let has_hci = (fs.stat('/sys/class/bluetooth/hci0') != null);
+	let show = has_hci ? sh('bluetoothctl show') : '';
+	let powered = (index(show, 'Powered: yes') >= 0);
+	let scanning = (fs.stat(SCAN_FLAG) != null) || (index(show, 'Discovering: yes') >= 0);
+
+	let dev_map = {};
+	let order = [];
+
+	function add_list(raw, flag_key) {
+		for (let line in split(raw, '\n')) {
+			let m = match(trim(line), /^Device\s+([0-9A-Fa-f:]{17})\s+(.*)$/);
+			if (!m) continue;
+			let mac = uc(m[1]);
+			let name = trim(m[2]);
+			if (!dev_map[mac]) {
+				dev_map[mac] = { mac: mac, name: name || mac, paired: false, connected: false };
+				push(order, mac);
+			} else if (length(name) > 0 && dev_map[mac].name == mac) {
+				dev_map[mac].name = name;
+			}
+			if (flag_key) dev_map[mac][flag_key] = true;
+		}
+	}
+
+	if (has_hci && powered) {
+		add_list(sh('bluetoothctl devices Connected'), 'connected');
+		add_list(sh('bluetoothctl devices Paired'), 'paired');
+		add_list(sh('bluetoothctl devices'), null);
+	}
+
+	let devices = [];
+	let conn_mac = '';
+	let conn_name = '';
+	for (let mac in order) {
+		let d = dev_map[mac];
+		if (d.connected && !length(conn_mac)) {
+			conn_mac = d.mac;
+			conn_name = d.name;
+		}
+		push(devices, d);
+		if (length(devices) >= 12) break;
+	}
+
+	let st = {
+		ok: has_hci,
+		powered: powered,
+		scanning: scanning,
+		connected_mac: conn_mac,
+		connected_name: conn_name,
+		count: length(devices),
+		devices: devices,
+		updated_ts: time()
+	};
+	write_json_atomic(STATE_FILE, st);
+	return st;
+}
+
+let cmd = ARGV[0] ?? 'status';
+
+if (cmd == 'status') {
+	let st = collect_status();
+	print(sprintf('%J\n', st));
+} else if (cmd == 'power') {
+	let arg = ARGV[1] ?? 'toggle';
+	let cur = collect_status();
+	let on = (arg == 'on') ? true : ((arg == 'off') ? false : !cur.powered);
+	sh(on ? 'bluetoothctl power on' : 'bluetoothctl power off');
+	if (on) {
+		sh('bluetoothctl pairable on');
+		sh('bluetoothctl agent NoInputNoOutput');
+		sh('bluetoothctl default-agent');
+	}
+	collect_status();
+} else if (cmd == 'scan') {
+	sh('bluetoothctl power on');
+	sh('bluetoothctl pairable on');
+	fs.writefile(SCAN_FLAG, '1\n');
+	collect_status();
+	/* Run 10s discovery while refreshing state JSON periodically */
+	system('(bluetoothctl --timeout 10 scan on >/dev/null 2>&1; rm -f /tmp/u60-bt-scanning; /usr/sbin/u60-bt-ctl status >/dev/null 2>&1) &');
+	for (let i = 0; i < 4; i++) {
+		sleep(2000);
+		collect_status();
+	}
+	fs.unlink(SCAN_FLAG);
+	collect_status();
+} else if (cmd == 'pair' && valid_mac(ARGV[1])) {
+	let mac = uc(ARGV[1]);
+	sh('bluetoothctl power on');
+	sh(sprintf('bluetoothctl trust %s', mac));
+	sh(sprintf('bluetoothctl pair %s', mac));
+	sh(sprintf('bluetoothctl connect %s', mac));
+	collect_status();
+} else if (cmd == 'connect' && valid_mac(ARGV[1])) {
+	let mac = uc(ARGV[1]);
+	sh('bluetoothctl power on');
+	sh(sprintf('bluetoothctl connect %s', mac));
+	collect_status();
+} else if (cmd == 'disconnect' && valid_mac(ARGV[1])) {
+	let mac = uc(ARGV[1]);
+	sh(sprintf('bluetoothctl disconnect %s', mac));
+	collect_status();
+} else if (cmd == 'remove' && valid_mac(ARGV[1])) {
+	let mac = uc(ARGV[1]);
+	sh(sprintf('bluetoothctl disconnect %s', mac));
+	sh(sprintf('bluetoothctl remove %s', mac));
+	collect_status();
+} else {
+	print('{"ok":false,"error":"usage: u60-bt-ctl status|power|scan|pair|connect|disconnect|remove"}\n');
+	exit(1);
+}
