@@ -71,25 +71,13 @@ jobs:
           cd ..
           cp -a fwtmp/fw fwtmp/fw_raw src/kernel-7.3.9/
           rm -rf fwtmp
-      - name: Customize firmware (OpenClash, latest Mihomo, tcpdump-full + u60-ims-tap, kernel ZRAM)
+      - name: Customize firmware (tcpdump-full + u60-ims-tap, STK/SMS/Dialer/Weather/NFC, iPerf3, kernel ZRAM)
         run: |
           cd src
-          # 1. Patch build-from-source.sh to clone vernesong/OpenClash and cross-compile u60-ims-tap with OpenWrt musl toolchain
+          # 1. Patch build-from-source.sh to cross-compile custom C tools with OpenWrt musl toolchain
           python3 - <<'PY'
           p = 'scripts/build-from-source.sh'
           s = open(p).read()
-          anchor1 = '    if [ ! -d package/luci-theme-argon ]; then\n        git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon\n    fi'
-          inject1 = anchor1 + '''
-              if [ ! -d package/openclash/luci-app-openclash ] && [ ! -d package/luci-app-openclash ]; then
-                  if git clone --depth 1 --filter=blob:none --sparse https://github.com/vernesong/OpenClash.git package/openclash; then
-                      git -C package/openclash sparse-checkout set luci-app-openclash
-                  else
-                      rm -rf package/openclash
-                      git clone --depth 1 https://github.com/vernesong/OpenClash.git package/openclash
-                  fi
-              fi'''
-          assert anchor1 in s, 'luci-theme-argon anchor not found in build-from-source.sh'
-          s = s.replace(anchor1, inject1, 1)
 
           anchor2 = 'python3 "$REPO_ROOT/scripts/package-mwrt-installer.py"'
           inject2 = '''mkdir -p "$REPO_ROOT/rootfs-overlay/usr/bin" "$REPO_ROOT/rootfs-overlay/usr/sbin" "$REPO_ROOT/rootfs-overlay/etc/init.d"
@@ -155,7 +143,7 @@ jobs:
           ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/S93u60-usb-headset
           ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/K10u60-usb-headset
 
-          # 1d. Install u60-iperf LAN speedtest + u60-pcap (tcpdump-full LuCI) + u60-weather-ctl + u60-clash-ctl
+          # 1d. Install u60-iperf LAN speedtest + u60-pcap (tcpdump-full LuCI) + u60-weather-ctl + u60-nfc-ctl
           mkdir -p rootfs-overlay/usr/sbin rootfs-overlay/usr/libexec/rpcd \
                    rootfs-overlay/usr/share/luci/menu.d rootfs-overlay/usr/share/rpcd/acl.d \
                    rootfs-overlay/www/luci-static/resources/view/u60 rootfs-overlay/www/cgi-bin
@@ -181,13 +169,12 @@ jobs:
                      rootfs-overlay/www/luci-static/resources/view/u60/pcap.js
 
           cp ../self/tools/u60-weather-ctl rootfs-overlay/usr/sbin/u60-weather-ctl
-          cp ../self/tools/u60-clash-ctl rootfs-overlay/usr/sbin/u60-clash-ctl
           cp ../self/tools/u60-nfc-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl
           cp ../self/tools/u60-nfc/u60.nfc rootfs-overlay/usr/libexec/rpcd/u60.nfc
           cp ../self/tools/u60-nfc/luci-app-u60-nfc.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json
           cp ../self/tools/u60-nfc/luci-app-u60-nfc-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json
           cp ../self/tools/u60-nfc/nfc.js rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
-          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-clash-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl rootfs-overlay/usr/libexec/rpcd/u60.nfc
+          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl rootfs-overlay/usr/libexec/rpcd/u60.nfc
           chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json \
                      rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json \
                      rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
@@ -208,30 +195,19 @@ jobs:
           ln -snf ../init.d/u60-weather rootfs-overlay/etc/rc.d/S94u60-weather
           ln -snf ../init.d/u60-weather rootfs-overlay/etc/rc.d/K10u60-weather
 
-          # 2. Enable luci-app-openclash, tcpdump and iperf3 in OpenWrt config (no sngrep)
-          sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d; /CONFIG_PACKAGE_iperf3/d' configs/u60-b31-stage5.config
+          # 2. Enable tcpdump and iperf3 in OpenWrt config; explicitly exclude OpenClash, Mihomo, WireGuard, sngrep
+          sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_mihomo/d; /CONFIG_PACKAGE_wireguard/d; /CONFIG_PACKAGE_luci-proto-wireguard/d; /CONFIG_PACKAGE_kmod-wireguard/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d; /CONFIG_PACKAGE_iperf3/d' configs/u60-b31-stage5.config
           cat >> configs/u60-b31-stage5.config <<'CFG'
-          CONFIG_PACKAGE_luci-app-openclash=y
           CONFIG_PACKAGE_tcpdump=y
           CONFIG_PACKAGE_iperf3=y
+          # CONFIG_PACKAGE_luci-app-openclash is not set
+          # CONFIG_PACKAGE_wireguard-tools is not set
+          # CONFIG_PACKAGE_luci-proto-wireguard is not set
+          # CONFIG_PACKAGE_kmod-wireguard is not set
           CFG
 
-          # 3. Download latest official MetaCubeX/mihomo (linux-arm64) + OpenClash symlinks
-          mkdir -p build/cache/dl rootfs-overlay/usr/bin rootfs-overlay/etc/openclash/core
-          MIHOMO_VER=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])" 2>/dev/null || echo "v1.19.35")
-          echo "Bundling Mihomo version: $MIHOMO_VER"
-          MIHOMO_GZ="build/cache/dl/mihomo-linux-arm64-${MIHOMO_VER}.gz"
-          if [ ! -s "$MIHOMO_GZ" ]; then
-            curl --fail --location --silent --show-error --retry 3 \
-              -o "$MIHOMO_GZ" "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-arm64-${MIHOMO_VER}.gz"
-          fi
-          gzip -dc "$MIHOMO_GZ" > rootfs-overlay/usr/bin/mihomo
-          chmod 0755 rootfs-overlay/usr/bin/mihomo
-          file rootfs-overlay/usr/bin/mihomo | grep -q "ARM aarch64" || { echo "mihomo is not ARM64 ELF"; exit 1; }
-          ln -snf /usr/bin/mihomo rootfs-overlay/etc/openclash/core/clash_meta
-          ln -snf /etc/openclash/core/clash_meta rootfs-overlay/etc/openclash/clash
-
-          # 4. Install built-in tcpdump-full wrapper (auto-disables IPAv6.0/WDI3 offload + starts u60-ims-tap DIAG 0x156E)
+          # 3. Install built-in tcpdump-full wrapper (auto-disables IPAv6.0/WDI3 offload + starts u60-ims-tap DIAG 0x156E)
+          mkdir -p rootfs-overlay/usr/bin
           cat > rootfs-overlay/usr/bin/tcpdump-full <<'EOF'
           #!/bin/sh
           WAS_ON=0
@@ -276,8 +252,8 @@ jobs:
           EOF
           chmod 0755 rootfs-overlay/usr/bin/tcpdump-full
 
-          # 5. Enable ZRAM + USB Audio Class (Type-C digital headset) in Linux 7.3.9 config
-          sed -i '/CONFIG_ZRAM/d; /CONFIG_ZSMALLOC/d; /CONFIG_CRYPTO_ZSTD/d; /CONFIG_CRYPTO_LZ4/d; /CONFIG_SND_USB_AUDIO/d' kernel-7.3.9/kernel-7.3.9-u60pro.config
+          # 4. Enable ZRAM + USB Audio Class (UAC wired headset / driverless USB BT adapter); disable WireGuard
+          sed -i '/CONFIG_ZRAM/d; /CONFIG_ZSMALLOC/d; /CONFIG_CRYPTO_ZSTD/d; /CONFIG_CRYPTO_LZ4/d; /CONFIG_SND_USB_AUDIO/d; /CONFIG_WIREGUARD/d' kernel-7.3.9/kernel-7.3.9-u60pro.config
           cat >> kernel-7.3.9/kernel-7.3.9-u60pro.config <<'KCFG'
           CONFIG_ZSMALLOC=y
           CONFIG_ZRAM=y
@@ -286,24 +262,25 @@ jobs:
           CONFIG_CRYPTO_LZ4=y
           CONFIG_CRYPTO_ZSTD=y
           CONFIG_SND_USB_AUDIO=y
+          # CONFIG_WIREGUARD is not set
           KCFG
       - name: "Verify 2/4: pre-build sanity (B31 gate, scripts, config present)"
         run: |
           cd src
           grep -q "B31" scripts/package-mwrt-installer.py || grep -rq "B31" scripts kernel-7.3.9 || { echo "B31 stock check not found in installer sources"; exit 1; }
-          for f in scripts/build-from-source.sh kernel-7.3.9/build_kernel_7_3_9.sh kernel-7.3.9/kernel-7.3.9-u60pro.config kernel-7.3.9/sdx75-zte-mu5250.dts kernel-7.3.9/keys/vble-qti.key rootfs-overlay/usr/bin/mihomo rootfs-overlay/usr/bin/tcpdump-full ../self/tools/u60-ims-tap.c; do
+          for f in scripts/build-from-source.sh kernel-7.3.9/build_kernel_7_3_9.sh kernel-7.3.9/kernel-7.3.9-u60pro.config kernel-7.3.9/sdx75-zte-mu5250.dts kernel-7.3.9/keys/vble-qti.key rootfs-overlay/usr/bin/tcpdump-full ../self/tools/u60-ims-tap.c; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
-          # Verify all custom features are present & zero Bluetooth config leaked
-          for sym in SUB_NFC SUB_CLASH SUB_WEATHER SUB_STK SUB_DIALER ACT_NFC_MODE ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_CLASH_MODE ACT_CLASH_NODE ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+          # Verify all custom features are present & zero Bluetooth/OpenClash/WireGuard bloat leaked
+          for sym in SUB_NFC SUB_WEATHER SUB_STK SUB_DIALER ACT_NFC_MODE ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
           done
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
           grep -q "MENU_SEL" ../self/tools/u60-stk-cat.c || { echo "missing MENU_SEL IPC in u60-stk-cat.c"; exit 1; }
           grep -q "^CONFIG_SND_USB_AUDIO=y$" kernel-7.3.9/kernel-7.3.9-u60pro.config || { echo "missing CONFIG_SND_USB_AUDIO=y"; exit 1; }
-          if grep -q "^CONFIG_BT=" kernel-7.3.9/kernel-7.3.9-u60pro.config; then echo "unexpected CONFIG_BT in kernel config"; exit 1; fi
+          if grep -Eq "^CONFIG_(BT|WIREGUARD)=" kernel-7.3.9/kernel-7.3.9-u60pro.config; then echo "unexpected CONFIG_BT/WIREGUARD in kernel config"; exit 1; fi
       - name: Build (README step 3)
         run: |
           cd src
@@ -318,8 +295,6 @@ jobs:
           cd ..
           python3 tests/check-boot-installer.py release/mwrt-u60pro-7.3.9-installer.tar.gz
           LIST=$(tar -tzf release/mwrt-u60pro-7.3.9-installer.tar.gz)
-          echo "$LIST" | grep -q '^rootfs/usr/bin/mihomo$' || { echo "missing mihomo in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/init.d/openclash$' || { echo "missing openclash in installer"; exit 1; }
           echo "$LIST" | grep -Eq '^rootfs/usr/(s?bin)/tcpdump$' || { echo "missing tcpdump in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/bin/tcpdump-full$' || { echo "missing tcpdump-full in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/bin/u60-ims-tap$' || { echo "missing u60-ims-tap in installer"; exit 1; }
@@ -338,15 +313,14 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/www/cgi-bin/u60-pcap-dl$' || { echo "missing u60-pcap-dl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' || { echo "missing pcap.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-weather-ctl$' || { echo "missing u60-weather-ctl in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-clash-ctl$' || { echo "missing u60-clash-ctl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-writer$' || { echo "missing u60-nfc-writer in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-ctl$' || { echo "missing u60-nfc-ctl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.nfc$' || { echo "missing u60.nfc in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/nfc.js$' || { echo "missing nfc.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/S94u60-weather$' || { echo "missing S94u60-weather in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-weather$' || { echo "missing K10u60-weather in installer"; exit 1; }
-          if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd'; then echo "unexpected Bluetooth files in installer"; exit 1; fi
-          echo "[OK] Verified all built-in tools (Mihomo, OpenClash, tcpdump-full, u60-ims-tap, u60-stk-cat + STK UI, u60-usb-headset, iperf3 + LuCI) and zero Bluetooth bloat!"
+          if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd|openclash|mihomo|u60-clash-ctl|wireguard'; then echo "unexpected BT/OpenClash/Mihomo/WireGuard files in installer"; exit 1; fi
+          echo "[OK] Verified lean, stable U60 Pro firmware (tcpdump-full, u60-ims-tap, STK, USB audio, iperf3, weather, NFC; zero BT/OpenClash/Mihomo/WireGuard)!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
           cd src
