@@ -20,10 +20,10 @@ inc_anchor = "#include <sys/socket.h>"
 assert inc_anchor in s, "missing sys/socket.h anchor"
 s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h\"", 1)
 
-# 1b. Add SUB_CLASH, SUB_WEATHER, SUB_STK & SUB_DIALER enum values (resilient to new upstream SUB_* items)
+# 1b. Add SUB_NFC, SUB_CLASH, SUB_WEATHER, SUB_STK & SUB_DIALER enum values
 m_sub = re.search(r"(SUB_LATENCY\s*=\s*22,[\s\S]*?)(\n\};)", s)
 assert m_sub, "missing SUB_LATENCY enum block"
-s = s[:m_sub.start(2)] + "\n    SUB_CLASH      = 96,\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
+s = s[:m_sub.start(2)] + "\n    SUB_NFC        = 95,\n    SUB_CLASH      = 96,\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
 
 # 2. Add new ACT_* enum values (resilient to new upstream ACT_* items)
 m_act = re.search(r"(ACT_CHPROBE_SELECT_CH,[\s\S]*?)(\n\};)", s)
@@ -59,7 +59,8 @@ s = s[:m_act.start(2)] + """
     ACT_CLASH_TOGGLE,
     ACT_CLASH_MODE,
     ACT_CLASH_GROUP,
-    ACT_CLASH_NODE,""" + s[m_act.start(2):]
+    ACT_CLASH_NODE,
+    ACT_NFC_MODE,""" + s[m_act.start(2):]
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
 nav_anchor = "    char     toast[96];\n    uint32_t toast_until;\n} ui_nav_t;"
@@ -172,6 +173,65 @@ static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
 static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
 static int draw_sub_weather(gfx_ctx_t *g, const gfx_theme_t *th);
 static int draw_sub_clash(gfx_ctx_t *g, const gfx_theme_t *th);
+static int draw_sub_nfc(gfx_ctx_t *g, const gfx_theme_t *th);
+
+typedef struct {
+    int  ok;
+    char active[16];
+    char title[48];
+    char summary[64];
+    char uid[32];
+    int  ndef_bytes;
+    char vcard_name[48];
+    char url_title[48];
+    char shortcut_name[48];
+} nfc_state_t;
+
+static nfc_state_t g_nfc;
+static time_t      g_nfc_loaded_at = 0;
+
+static void nfc_ctl_async(const char *arg1, const char *arg2)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (arg2)
+            execl("/usr/sbin/u60-nfc-ctl", "u60-nfc-ctl", arg1, arg2, (char *)NULL);
+        else
+            execl("/usr/sbin/u60-nfc-ctl", "u60-nfc-ctl", arg1, (char *)NULL);
+        _exit(127);
+    }
+}
+
+static void nfc_load_state(int force)
+{
+    time_t now = time(NULL);
+    if (!force && g_nfc_loaded_at && (now - g_nfc_loaded_at) < 2) return;
+    g_nfc_loaded_at = now;
+    memset(&g_nfc, 0, sizeof(g_nfc));
+    snprintf(g_nfc.active, sizeof(g_nfc.active), "wifi");
+    snprintf(g_nfc.title, sizeof(g_nfc.title), "一碰连 Wi-Fi");
+    FILE *fp = fopen("/tmp/u60-nfc.state", "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\\n' || line[l - 1] == '\\r')) line[--l] = '\\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\\0';
+        const char *k = line, *v = eq + 1;
+        if (!strcmp(k, "ok"))                 g_nfc.ok = atoi(v);
+        else if (!strcmp(k, "active"))        snprintf(g_nfc.active, sizeof(g_nfc.active), "%s", v);
+        else if (!strcmp(k, "title"))         snprintf(g_nfc.title, sizeof(g_nfc.title), "%s", v);
+        else if (!strcmp(k, "summary"))       snprintf(g_nfc.summary, sizeof(g_nfc.summary), "%s", v);
+        else if (!strcmp(k, "uid"))           snprintf(g_nfc.uid, sizeof(g_nfc.uid), "%s", v);
+        else if (!strcmp(k, "ndef_bytes"))    g_nfc.ndef_bytes = atoi(v);
+        else if (!strcmp(k, "vcard_name"))    snprintf(g_nfc.vcard_name, sizeof(g_nfc.vcard_name), "%s", v);
+        else if (!strcmp(k, "url_title"))     snprintf(g_nfc.url_title, sizeof(g_nfc.url_title), "%s", v);
+        else if (!strcmp(k, "shortcut_name")) snprintf(g_nfc.shortcut_name, sizeof(g_nfc.shortcut_name), "%s", v);
+    }
+    fclose(fp);
+}
 
 /* -------------------- Weather & OpenClash State Caches -------------------- */
 typedef struct {
@@ -981,6 +1041,59 @@ static int draw_sub_clash(gfx_ctx_t *g, const gfx_theme_t *th)
     return y + 8;
 }
 
+static int draw_sub_nfc(gfx_ctx_t *g, const gfx_theme_t *th)
+{
+    nfc_load_state(0);
+    int y = 70;
+    int is_on = (strcmp(g_nfc.active, "off") != 0);
+
+    /* Status Card */
+    gfx_glass_card(g, 10, y, 300, 60, 14, is_on);
+    gfx_round_rect(g, 20, y + 14, 34, 34, 9,
+                   is_on ? RGB(139, 92, 246) : RGB(100, 116, 139), 225, RGB(255, 255, 255), 40);
+    gfx_text_vcenter(g, FONT_UI, 11, 37, y + 31, "NFC", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    {
+        char tfit[48], sfit[64];
+        utf8_fit_px(tfit, sizeof(tfit), g_nfc.title[0] ? g_nfc.title : "NFC 智能卡片", FONT_UI, 14, 224);
+        gfx_text_vcenter(g, FONT_UI, 14, 62, y + 22, tfit, th->txt_main, 255, ALIGN_LEFT);
+        if (g_nfc.summary[0])
+            utf8_fit_px(sfit, sizeof(sfit), g_nfc.summary, FONT_UI, 11, 224);
+        else
+            snprintf(sfit, sizeof(sfit), "UID: %s", g_nfc.uid[0] ? g_nfc.uid : "FM11NT082C");
+        gfx_text_vcenter(g, FONT_UI, 11, 62, y + 43, sfit,
+                         is_on ? RGB(196, 181, 253) : th->txt_muted, 235, ALIGN_LEFT);
+    }
+    y += 68;
+
+    static const char *NKEY[6] = { "wifi", "vcard", "url", "shortcut", "text", "off" };
+    static const char *NLAB[6] = { "一碰连 Wi-Fi", "电子名片 (vCard)", "个人主页链接", "手机快捷指令", "自定义文本 / 码", "关闭 NFC 射频" };
+    const char *NSUB[6] = {
+        "手机贴近自动连接当前热点",
+        g_nfc.vcard_name[0] ? g_nfc.vcard_name : "在 Web 页面配置名片信息",
+        g_nfc.url_title[0] ? g_nfc.url_title : "在 Web 页面配置主页链接",
+        g_nfc.shortcut_name[0] ? g_nfc.shortcut_name : "iOS 捷径 / Android Tasker",
+        "自定义 UTF-8 文本或二维码",
+        "清空 NDEF 并进入射频静默"
+    };
+
+    for (int i = 0; i < 6; i++) {
+        int sel = (!strcmp(g_nfc.active, NKEY[i]));
+        gfx_glass_card(g, 10, y, 300, 54, 14, sel);
+        gfx_text_vcenter(g, FONT_UI, 14, 22, y + 19, NLAB[i],
+                         sel ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_LEFT);
+        char sfit[56];
+        utf8_fit_px(sfit, sizeof(sfit), NSUB[i], FONT_UI, 11, 240);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 38, sfit, th->txt_sub, 230, ALIGN_LEFT);
+        if (sel)
+            gfx_text_vcenter(g, FONT_UI, 15, 294, y + 27, "✓", RGB(110, 231, 183), 255, ALIGN_RIGHT);
+        gfx_hit_add(g, 10, y, 300, 54, ACT_NFC_MODE, i);
+        y += 60;
+    }
+
+    gfx_text_vcenter(g, FONT_UI, 11, 160, y + 10, "内容编辑与二维码请在 Web「网络 → NFC 智能卡片」配置", th->txt_muted, 215, ALIGN_CENTER);
+    return y + 28;
+}
+
 static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
 {
     int y = 70;
@@ -1418,6 +1531,16 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
             show_toast(nv, "正在切换代理节点...", now_ms);
         }
         break;
+    case ACT_NFC_MODE: {
+        static const char *NKEY[6] = { "wifi", "vcard", "url", "shortcut", "text", "off" };
+        static const char *NMSG[6] = { "已切换为一碰连 Wi-Fi", "已切换为电子名片", "已切换为个人主页链接", "已切换为快捷指令触发器", "已切换为自定义文本", "已关闭 NFC 射频" };
+        if (param >= 0 && param < 6) {
+            nfc_ctl_async("activate", NKEY[param]);
+            g_nfc_loaded_at = 0;
+            show_toast(nv, NMSG[param], now_ms);
+        }
+        break;
+    }
     case ACT_CLOSE_MODAL:""", 1)
 
 # 6b. Add Dialpad shortcut card at top of SUB_VOICE_LOG
@@ -1523,11 +1646,11 @@ s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
 
 title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
 assert title_anchor in s, "missing SUB_BARK title anchor"
-s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_CLASH:     title = "OpenClash 代理"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
+s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_NFC:       title = "NFC 智能卡片"; break;\n    case SUB_CLASH:     title = "OpenClash 代理"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
 
 disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;"
 assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
-s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_CLASH:      end_y = draw_sub_clash(g, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_NFC:        end_y = draw_sub_nfc(g, th); break;\n    case SUB_CLASH:      end_y = draw_sub_clash(g, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
 
 # 6c2. Add Cards 5/6/7 in draw_sub_tools(): SIM 卡应用 (STK), 天气预报, OpenClash 代理
 tools_end_anchor = """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN_SUB, SUB_VOICE_LOG);
@@ -1589,12 +1712,30 @@ s = s.replace(tools_end_anchor, """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN
     }
     gfx_chevron_right(g, 293.0f, 671.0f, 3.6f, th->txt_muted, 210);
     gfx_hit_add(g, 10, 634, 300, 74, ACT_OPEN_SUB, SUB_CLASH);
-    return 716;""", 1)
 
-# 6c3. Auto-refresh Clash/Weather when opening their subpages
+    /* Card 8: Custom NDEF NFC Smart Card Switcher (y=716, h=74) */
+    nfc_load_state(0);
+    {
+        int nfc_on = (strcmp(g_nfc.active, "off") != 0);
+        gfx_glass_card(g, 10, 716, 300, 74, 16, nfc_on);
+        gfx_round_rect(g, 22, 737, 32, 32, 8,
+                       nfc_on ? RGB(139, 92, 246) : RGB(100, 116, 139), 225, RGB(255, 255, 255), 40);
+        gfx_text_vcenter(g, FONT_UI, 10, 38, 753, "NFC", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 14, 64, 744, "NFC 智能卡片", th->txt_main, 255, ALIGN_LEFT);
+        char nsub[80], nfit[80];
+        snprintf(nsub, sizeof(nsub), "%s · 点击一键切换 ›", g_nfc.title[0] ? g_nfc.title : "一碰连 Wi-Fi");
+        utf8_fit_px(nfit, sizeof(nfit), nsub, FONT_UI, 12, 220);
+        gfx_text_vcenter(g, FONT_UI, 12, 64, 766, nfit, nfc_on ? RGB(196, 181, 253) : th->txt_sub, 240, ALIGN_LEFT);
+        gfx_chevron_right(g, 293.0f, 753.0f, 3.6f, th->txt_muted, 210);
+        gfx_hit_add(g, 10, 716, 300, 74, ACT_OPEN_SUB, SUB_NFC);
+    }
+    return 798;""", 1)
+
+# 6c3. Auto-refresh Clash/Weather/NFC when opening their subpages
 open_sub_anchor = "        if (param == SUB_SMS || param == SUB_TOOLS) state_request_sms_refresh();"
 assert open_sub_anchor in s, "missing ACT_OPEN_SUB anchor"
 s = s.replace(open_sub_anchor, open_sub_anchor + """
+        if (param == SUB_NFC) { nfc_ctl_async("status", NULL); }
         if (param == SUB_CLASH) { g_clash_sel_grp = -1; clash_ctl_async("status", NULL, NULL); }
         if (param == SUB_WEATHER) { g_wx_pick_city = 0; if (!g_wx.ok) wx_ctl_async("refresh", NULL); }""", 1)
 
