@@ -3,8 +3,9 @@
 
 import * as fs from 'fs';
 
-const CONF_FILE  = '/etc/u60-weather.conf';
-const STATE_FILE = '/tmp/u60-weather.state';
+const CONF_FILE    = '/etc/u60-weather.conf';
+const STATE_FILE   = '/tmp/u60-weather.state';
+const IPCHECK_FILE = '/tmp/u60-ipcheck.json';
 
 function shell_quote(s) {
 	return "'" + replace(s ?? '', "'", "'\\''") + "'";
@@ -24,12 +25,18 @@ function url_encode(s) {
 	return out;
 }
 
-function http_get_json(url) {
-	let p = fs.popen('curl -fsSL --max-time 8 ' + shell_quote(url) + ' 2>/dev/null', 'r');
+function http_get(url, extra) {
+	let cmd = sprintf('curl -fsSL --max-time 8 %s %s 2>/dev/null', extra ?? '', shell_quote(url));
+	let p = fs.popen(cmd, 'r');
 	if (!p) return null;
 	let raw = p.read('all');
 	p.close();
-	if (!raw || length(trim(raw)) == 0) return null;
+	return (raw && length(trim(raw)) > 0) ? trim(raw) : null;
+}
+
+function http_get_json(url) {
+	let raw = http_get(url, '');
+	if (!raw) return null;
 	try { return json(raw); } catch (e) { return null; }
 }
 
@@ -50,7 +57,7 @@ function wmo_desc(code) {
 	if (code == 73) return '中雪';
 	if (code == 75 || code == 77) return '大雪';
 	if (code >= 80 && code <= 82) return '阵雨';
-	if (code == 85 || code == 86) return '阵雪';
+	if (code >= 85 && code <= 86) return '阵雪';
 	if (code >= 95 && code <= 99) return '雷阵雨';
 	return '多云';
 }
@@ -58,7 +65,6 @@ function wmo_desc(code) {
 function weekday_cn(date_str, idx) {
 	if (idx == 0) return '今天';
 	if (idx == 1) return '明天';
-	/* Zeller / Tomohiko Sakamoto for YYYY-MM-DD */
 	let m = match(date_str ?? '', /^(\d{4})-(\d{2})-(\d{2})/);
 	if (!m) return sprintf('第%d天', idx + 1);
 	let y = int(m[1]), mo = int(m[2]), d = int(m[3]);
@@ -69,7 +75,7 @@ function weekday_cn(date_str, idx) {
 	return names[w] ?? '';
 }
 
-function read_conf_city() {
+function read_conf() {
 	let raw = fs.readfile(CONF_FILE);
 	if (!raw) return 'auto';
 	let c = trim(raw);
@@ -81,38 +87,103 @@ function write_state(lines) {
 	fs.rename(STATE_FILE + '.tmp', STATE_FILE);
 }
 
+/* Parse "中国 · 江西 · 南昌 · 移动" or "中国 江西 南昌 移动" -> { prov, city } */
+function parse_cn_loc(loc) {
+	if (!loc) return null;
+	let clean = replace(loc, /·/g, ' ');
+	let raw_parts = split(trim(clean), /\s+/);
+	let parts = [];
+	for (let p in raw_parts) {
+		p = trim(p);
+		if (!p) continue;
+		if (p == '中国' || p == '移动' || p == '联通' || p == '电信' || p == '广电' || p == '铁通' ||
+		    p == '教育网' || p == '鹏博士' || index(p, '移动') >= 0 || index(p, '联通') >= 0 || index(p, '电信') >= 0)
+			continue;
+		push(parts, p);
+	}
+	if (length(parts) == 0) return null;
+	if (length(parts) == 1) return { prov: parts[0], city: parts[0] };
+	return { prov: parts[0], city: parts[1] };
+}
+
+function detect_egress_city() {
+	/* 1. Prefer U60 Pro built-in 出口查询 cached result (/tmp/u60-ipcheck.json) */
+	let raw = fs.readfile(IPCHECK_FILE);
+	if (raw) {
+		try {
+			let j = json(raw);
+			let loc = j?.direct_v4_loc || j?.direct_v6_loc || '';
+			let parsed = parse_cn_loc(loc);
+			if (parsed && parsed.city) return parsed;
+		} catch (e) {}
+	}
+	/* 2. Query myip.ipip.net directly (same authoritative domestic source as u60-ctl 出口查询) */
+	let ipip = http_get('https://myip.ipip.net', '-4');
+	if (ipip) {
+		let m = match(ipip, /来自于[：:]\s*(.+)$/);
+		if (m) {
+			let parsed = parse_cn_loc(m[1]);
+			if (parsed && parsed.city) return parsed;
+		}
+	}
+	return null;
+}
+
+function geocode_city(city_name, prov_hint) {
+	let url = 'https://geocoding-api.open-meteo.com/v1/search?name=' + url_encode(city_name) + '&count=8&language=zh&format=json';
+	let geo = http_get_json(url);
+	if (!geo || !geo.results || length(geo.results) == 0) return null;
+	let best = geo.results[0];
+	for (let r in geo.results) {
+		let cc = r.country_code ?? '';
+		let adm = r.admin1 ?? '';
+		if (prov_hint && length(prov_hint) > 0 && index(adm, prov_hint) >= 0) {
+			return r;
+		}
+		if (cc == 'CN' && (best.country_code ?? '') != 'CN') {
+			best = r;
+		}
+	}
+	return best;
+}
+
 function do_refresh() {
-	let conf = read_conf_city();
+	let conf = read_conf();
 	let mode = (conf == 'auto' || conf == '') ? 'auto' : 'manual';
-	let city = '';
+	let city_label = '';
 	let lat = null, lon = null;
 
 	if (mode == 'auto') {
-		let ipj = http_get_json('http://ip-api.com/json/?lang=zh-CN');
-		if (ipj && ipj.status == 'success' && ipj.lat != null && ipj.lon != null) {
-			lat = ipj.lat;
-			lon = ipj.lon;
-			let reg = trim(ipj.regionName ?? '');
-			let ct  = trim(ipj.city ?? '');
-			if (reg && ct && reg != ct && index(reg, '市') >= 0)
-				city = reg + '·' + ct;
-			else
-				city = ct || reg || '当前位置';
-		} else {
-			let ip2 = http_get_json('https://ipwho.is/');
-			if (ip2 && ip2.success && ip2.latitude != null && ip2.longitude != null) {
-				lat = ip2.latitude;
-				lon = ip2.longitude;
-				city = trim(ip2.city ?? ip2.region ?? '当前位置');
+		let eg = detect_egress_city();
+		if (eg && eg.city) {
+			let r = geocode_city(eg.city, eg.prov);
+			if (r) {
+				lat = r.latitude;
+				lon = r.longitude;
+				city_label = (eg.prov && eg.prov != eg.city) ? (eg.prov + '·' + eg.city) : eg.city;
+			}
+		}
+		if (lat == null || lon == null) {
+			let ipj = http_get_json('http://ip-api.com/json/?lang=zh-CN');
+			if (ipj && ipj.status == 'success' && ipj.lat != null && ipj.lon != null) {
+				lat = ipj.lat;
+				lon = ipj.lon;
+				city_label = trim(ipj.city ?? ipj.regionName ?? '当前位置');
 			}
 		}
 	} else {
-		let geo = http_get_json('https://geocoding-api.open-meteo.com/v1/search?name=' + url_encode(conf) + '&count=1&language=zh&format=json');
-		if (geo && geo.results && length(geo.results) > 0) {
-			let r = geo.results[0];
+		/* conf may be "江西|南昌" or "南昌" */
+		let prov = '', cname = conf;
+		if (index(conf, '|') >= 0) {
+			let sp = split(conf, '|');
+			prov = trim(sp[0] ?? '');
+			cname = trim(sp[1] ?? '');
+		}
+		let r = geocode_city(cname, prov);
+		if (r) {
 			lat = r.latitude;
 			lon = r.longitude;
-			city = trim(r.name ?? conf);
+			city_label = (prov && prov != cname) ? (prov + '·' + cname) : (r.name ?? cname);
 		}
 	}
 
@@ -123,7 +194,7 @@ function do_refresh() {
 		write_state([
 			'ok=0',
 			'mode=' + mode,
-			'city=' + (mode == 'manual' ? conf : '定位失败'),
+			'city=' + (mode == 'manual' ? replace(conf, '|', '·') : '定位失败'),
 			'updated=' + upd,
 			'err=无法获取城市坐标，请检查网络'
 		]);
@@ -142,7 +213,7 @@ function do_refresh() {
 		write_state([
 			'ok=0',
 			'mode=' + mode,
-			'city=' + city,
+			'city=' + city_label,
 			'updated=' + upd,
 			'err=天气接口请求失败'
 		]);
@@ -158,7 +229,7 @@ function do_refresh() {
 	let lines = [
 		'ok=1',
 		'mode=' + mode,
-		'city=' + replace(city, /[\r\n=]/g, ''),
+		'city=' + replace(city_label, /[\r\n=]/g, ''),
 		'updated=' + upd,
 		sprintf('temp=%.0f', cur.temperature_2m ?? 0),
 		sprintf('feels=%.0f', cur.apparent_temperature ?? (cur.temperature_2m ?? 0)),
@@ -197,7 +268,6 @@ if (cmd == 'set') {
 	sleep(4000);
 	while (true) {
 		let rc = do_refresh();
-		/* Retry in 60s if network wasn't ready yet, otherwise refresh every 30 min */
 		sleep(rc == 0 ? 1800000 : 60000);
 	}
 }
