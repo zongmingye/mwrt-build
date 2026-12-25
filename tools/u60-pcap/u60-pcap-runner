@@ -93,6 +93,8 @@ function stop_capture() {
 	if (st) {
 		st.running = false;
 		st.tcpdump_pid = 0;
+		st.stop_reason = '手动停止';
+		st.error = '';
 		let fi = st.file ? fs.stat(PCAP_DIR + '/' + st.file) : null;
 		st.size_bytes = fi ? fi.size : (st.size_bytes ?? 0);
 		write_json(STATE_FILE, st);
@@ -133,7 +135,7 @@ if (action == 'run') {
 	let bin = (use_ims && fs.access('/usr/bin/tcpdump-full', 'x')) ? '/usr/bin/tcpdump-full' : '/usr/bin/tcpdump';
 	let cmd = sprintf('%s -i %s -s 0 -U -w %s', bin, shell_quote(iface), shell_quote(fpath));
 	if (length(bpf) > 0) {
-		cmd += ' ' + bpf;
+		cmd += ' ' + shell_quote(bpf);
 	}
 	let err_log = PCAP_DIR + '/last.err';
 	let child_pid_file = PCAP_DIR + '/tcpdump.pid';
@@ -175,9 +177,13 @@ if (action == 'run') {
 		let sz = fi ? fi.size : 0;
 
 		if (!pid_alive(tpid)) {
-			reason = 'exited';
+			reason = '已停止';
 			let el = trim(fs.readfile(err_log) ?? '');
-			if (sz == 0 && length(el) > 0) st.error = el;
+			/* Only report real errors, not tcpdump's normal 'listening on ...' stderr summary */
+			if (length(el) > 0 && !match(el, /listening on /)) {
+				st.error = el;
+				reason = '启动失败';
+			}
 			st.elapsed = elapsed;
 			st.size_bytes = sz;
 			break;
