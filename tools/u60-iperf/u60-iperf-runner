@@ -63,15 +63,24 @@ function run_stream(cmd, mode, base_state, on_done) {
 		protocol: 'TCP',
 		streams: base_state.streams ?? 1,
 		duration: base_state.duration ?? 0,
+		continuous: (base_state.duration === 0),
 		elapsed_s: 0,
 		up_mbps: base_state.up_mbps ?? 0,
 		down_mbps: base_state.down_mbps ?? 0,
 		up_peak: base_state.up_peak ?? 0,
 		down_peak: base_state.down_peak ?? 0,
+		up_min: 0,
+		down_min: 0,
+		up_avg: 0,
+		down_avg: 0,
+		drop_cnt: 0,
+		samples: [],
 		retrans: 0,
 		error: '',
 		updated_ts: time()
 	};
+	let dl_sum = 0, dl_cnt = 0;
+	let ul_sum = 0, ul_cnt = 0;
 	write_json_atomic(LIVE_FILE, st);
 
 	let last_end = null;
@@ -112,7 +121,14 @@ function run_stream(cmd, mode, base_state, on_done) {
 			if (mode == 'server' || base_state.reset_rates) {
 				st.up_mbps = 0; st.down_mbps = 0;
 				st.up_peak = 0; st.down_peak = 0;
+				st.up_min = 0; st.down_min = 0;
+				st.up_avg = 0; st.down_avg = 0;
+				st.drop_cnt = 0;
+				st.samples = [];
+				dl_sum = 0; dl_cnt = 0;
+				ul_sum = 0; ul_cnt = 0;
 			}
+			st.continuous = (st.duration == 0);
 			st.updated_ts = time();
 			write_json_atomic(LIVE_FILE, st);
 		} else if (ev == 'interval') {
@@ -121,32 +137,55 @@ function run_stream(cmd, mode, base_state, on_done) {
 			let sec = sum.seconds ?? 0;
 			if (sec < 0.05) continue; /* skip tiny trailing flush interval */
 
+			let cur_dl = -1, cur_ul = -1;
 			let bps = sum.bits_per_second ?? 0;
 			let mbps = round1(bps / 1000000.0);
 			if (sum.sender) {
 				/* U60 is sending => Downlink (U60 -> client) */
+				cur_dl = mbps;
 				st.down_mbps = mbps;
 				if (mbps > st.down_peak) st.down_peak = mbps;
+				if (dl_cnt == 0 || mbps < st.down_min) st.down_min = mbps;
+				dl_sum += mbps; dl_cnt++;
+				st.down_avg = round1(dl_sum / dl_cnt);
 				if (sum.retransmits != null) st.retrans += sum.retransmits;
 			} else {
 				/* U60 is receiving => Uplink (client -> U60) */
+				cur_ul = mbps;
 				st.up_mbps = mbps;
 				if (mbps > st.up_peak) st.up_peak = mbps;
+				if (ul_cnt == 0 || mbps < st.up_min) st.up_min = mbps;
+				ul_sum += mbps; ul_cnt++;
+				st.up_avg = round1(ul_sum / ul_cnt);
 			}
 
 			if (type(srev) == 'object') {
 				let rmbps = round1((srev.bits_per_second ?? 0) / 1000000.0);
 				if (srev.sender) {
+					cur_dl = rmbps;
 					st.down_mbps = rmbps;
 					if (rmbps > st.down_peak) st.down_peak = rmbps;
+					if (dl_cnt == 0 || rmbps < st.down_min) st.down_min = rmbps;
+					dl_sum += rmbps; dl_cnt++;
+					st.down_avg = round1(dl_sum / dl_cnt);
 					if (srev.retransmits != null) st.retrans += srev.retransmits;
 				} else {
+					cur_ul = rmbps;
 					st.up_mbps = rmbps;
 					if (rmbps > st.up_peak) st.up_peak = rmbps;
+					if (ul_cnt == 0 || rmbps < st.up_min) st.up_min = rmbps;
+					ul_sum += rmbps; ul_cnt++;
+					st.up_avg = round1(ul_sum / ul_cnt);
 				}
 			}
 
+			if ((cur_dl >= 0 && cur_dl < 1.0) || (cur_ul >= 0 && cur_ul < 1.0)) {
+				st.drop_cnt++;
+			}
+
 			st.elapsed_s = round1(sum.end ?? st.elapsed_s);
+			push(st.samples, [st.elapsed_s, cur_dl >= 0 ? cur_dl : 0, cur_ul >= 0 ? cur_ul : 0]);
+			if (length(st.samples) > 60) st.samples = slice(st.samples, length(st.samples) - 60);
 			st.updated_ts = time();
 			write_json_atomic(LIVE_FILE, st);
 		} else if (ev == 'end') {
@@ -247,10 +286,13 @@ if (action == 'server') {
 
 	if (!match(target, /^[0-9a-zA-Z.:_-]+$/)) exit(1);
 	if (port < 1 || port > 65535) port = 5201;
-	if (duration < 2 || duration > 60) duration = 8;
+	if (duration != 0 && (duration < 2 || duration > 86400)) duration = 8;
 	if (parallel < 1 || parallel > 16) parallel = 4;
 
 	fs.writefile(CLI_PID, '' + mypid() + '\n');
+
+	/* Continuous mode (duration == 0) with 'both' switches to simultaneous bidir -t 0 */
+	if (duration == 0 && dir_mode == 'both') dir_mode = 'bidir';
 
 	if (dir_mode == 'both') {
 		let cmd_dl = sprintf("iperf3 -c '%s' -p %d -t %d -P %d -i 1 --json-stream --forceflush 2>&1",
