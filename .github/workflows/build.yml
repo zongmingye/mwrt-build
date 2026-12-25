@@ -109,27 +109,13 @@ jobs:
           open(p, 'w').write(s)
           PY
 
-          # 1b. Patch native-screen/src/ui_main.c (SIM Quick Confirm + SMS popup + Dialpad + BT Pairing)
-          #     and src/u60-voiced.c (local 16kHz PCM socket)
+          # 1b. Patch native-screen/src/ui_main.c (SIM Quick Confirm + SMS popup + Dialpad)
+          #     and src/u60-voiced.c (local 16kHz PCM socket for USB Type-C headset)
           python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
 
-          # 1c. Install u60-bt-ctl + procd init scripts (USB Bluetooth dongle -> hci0)
-          mkdir -p rootfs-overlay/etc/init.d rootfs-overlay/etc/rc.d rootfs-overlay/usr/sbin
-          cp ../self/tools/u60-bt-ctl rootfs-overlay/usr/sbin/u60-bt-ctl
-          chmod 0755 rootfs-overlay/usr/sbin/u60-bt-ctl
-          cat > rootfs-overlay/etc/init.d/u60-bt <<'BTINIT'
-          #!/bin/sh /etc/rc.common
-          START=91
-          STOP=10
-
-          start() {
-              (sleep 3; /usr/sbin/u60-bt-ctl status >/dev/null 2>&1) &
-          }
-          BTINIT
-          chmod 0755 rootfs-overlay/etc/init.d/u60-bt
-          ln -snf ../init.d/u60-bt rootfs-overlay/etc/rc.d/S91u60-bt
-          ln -snf ../init.d/u60-bt rootfs-overlay/etc/rc.d/K10u60-bt
+          # 1c. Add u60-stk-cat & u60-usb-headset procd init scripts
+          mkdir -p rootfs-overlay/etc/init.d rootfs-overlay/etc/rc.d
           cat > rootfs-overlay/etc/init.d/u60-stk-cat <<'STKINIT'
           #!/bin/sh /etc/rc.common
           START=92
@@ -178,14 +164,12 @@ jobs:
                      rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-iperf.json \
                      rootfs-overlay/www/luci-static/resources/view/u60/iperf.js
 
-          # 2. Enable luci-app-openclash, tcpdump, iperf3 and BlueZ in OpenWrt config (no sngrep)
-          sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d; /CONFIG_PACKAGE_iperf3/d; /CONFIG_PACKAGE_bluez-daemon/d; /CONFIG_PACKAGE_bluez-utils/d' configs/u60-b31-stage5.config
+          # 2. Enable luci-app-openclash, tcpdump and iperf3 in OpenWrt config (no sngrep)
+          sed -i '/CONFIG_PACKAGE_luci-app-openclash/d; /CONFIG_PACKAGE_tcpdump/d; /CONFIG_PACKAGE_sngrep/d; /CONFIG_PACKAGE_iperf3/d' configs/u60-b31-stage5.config
           cat >> configs/u60-b31-stage5.config <<'CFG'
           CONFIG_PACKAGE_luci-app-openclash=y
           CONFIG_PACKAGE_tcpdump=y
           CONFIG_PACKAGE_iperf3=y
-          CONFIG_PACKAGE_bluez-daemon=y
-          CONFIG_PACKAGE_bluez-utils=y
           CFG
 
           # 3. Download latest official MetaCubeX/mihomo (linux-arm64) + OpenClash symlinks
@@ -248,8 +232,8 @@ jobs:
           EOF
           chmod 0755 rootfs-overlay/usr/bin/tcpdump-full
 
-          # 5. Enable ZRAM + USB Audio Class + USB Bluetooth Dongle (btusb + RFCOMM + SCO) in Linux 7.3.9 config
-          sed -i '/CONFIG_ZRAM/d; /CONFIG_ZSMALLOC/d; /CONFIG_CRYPTO_ZSTD/d; /CONFIG_CRYPTO_LZ4/d; /CONFIG_SND_USB_AUDIO/d; /CONFIG_BT/d' kernel-7.3.9/kernel-7.3.9-u60pro.config
+          # 5. Enable ZRAM + USB Audio Class (Type-C digital headset) in Linux 7.3.9 config
+          sed -i '/CONFIG_ZRAM/d; /CONFIG_ZSMALLOC/d; /CONFIG_CRYPTO_ZSTD/d; /CONFIG_CRYPTO_LZ4/d; /CONFIG_SND_USB_AUDIO/d' kernel-7.3.9/kernel-7.3.9-u60pro.config
           cat >> kernel-7.3.9/kernel-7.3.9-u60pro.config <<'KCFG'
           CONFIG_ZSMALLOC=y
           CONFIG_ZRAM=y
@@ -258,18 +242,6 @@ jobs:
           CONFIG_CRYPTO_LZ4=y
           CONFIG_CRYPTO_ZSTD=y
           CONFIG_SND_USB_AUDIO=y
-          CONFIG_BT=y
-          CONFIG_BT_BREDR=y
-          CONFIG_BT_RFCOMM=y
-          CONFIG_BT_RFCOMM_TTY=y
-          CONFIG_BT_BNEP=y
-          CONFIG_BT_HIDP=y
-          CONFIG_BT_LE=y
-          CONFIG_BT_HCIBTUSB=y
-          CONFIG_BT_HCIBTUSB_BCM=y
-          CONFIG_BT_HCIBTUSB_RTL=y
-          CONFIG_BT_HCIBTUSB_MTK=y
-          # CONFIG_BT_HCIBTUSB_AUTOSUSPEND is not set
           KCFG
       - name: "Verify 2/4: pre-build sanity (B31 gate, scripts, config present)"
         run: |
