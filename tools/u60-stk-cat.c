@@ -857,7 +857,10 @@ int main(int argc, char **argv) {
                                     fprintf(stderr, "    item[%u]: %s\n", next.item_ids[k], next.item_labels[k]);
                             }
                             if (next.cmd_type == STK_CMD_PROVIDE_LOCAL_INFO) {
-                                /* Modem handles 0x26 internally on SDX75; log only */
+                                /* Reply to Date-Time (0x03) / Language (0x04) via SEND_TR so SIM applet proceeds! */
+                                if (next.cmd_qual == 0x03 || next.cmd_qual == 0x04) {
+                                    qmi_cat_send_tr(&cat, &next, STK_RES_OK, NULL, 0);
+                                }
                                 continue;
                             }
                             if (next.cmd_type == STK_CMD_SETUP_MENU) {
