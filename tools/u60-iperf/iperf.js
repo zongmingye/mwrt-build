@@ -41,6 +41,54 @@ function fmtRate(v) {
 	return n.toFixed(1);
 }
 
+function fmtDur(sec) {
+	var s = Math.floor(Number(sec) || 0);
+	if (s < 60) return fmtRate(sec) + 's';
+	var h = Math.floor(s / 3600);
+	var m = Math.floor((s % 3600) / 60);
+	var r = s % 60;
+	var p = function(x) { return (x < 10 ? '0' : '') + x; };
+	return h > 0 ? (h + ':' + p(m) + ':' + p(r)) : (p(m) + ':' + p(r));
+}
+
+function buildSparklineSvg(samples) {
+	var W = 680, H = 130, PL = 42, PR = 12, PT = 10, PB = 20;
+	var iw = W - PL - PR, ih = H - PT - PB;
+	if (!samples || samples.length < 2) {
+		return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:130px;display:block;">' +
+			'<text x="' + (W / 2) + '" y="' + (H / 2) + '" text-anchor="middle" fill="#94a3b8" font-size="13">开始打流后每秒实时绘制最近 60 秒无线速率连续性曲线</text></svg>';
+	}
+	var maxV = 100;
+	for (var i = 0; i < samples.length; i++) {
+		if (samples[i][1] > maxV) maxV = samples[i][1];
+		if (samples[i][2] > maxV) maxV = samples[i][2];
+	}
+	maxV = Math.ceil(maxV / 100) * 100;
+	var n = samples.length;
+	var dlPts = [], ulPts = [];
+	for (var i = 0; i < n; i++) {
+		var x = PL + (i / (n - 1)) * iw;
+		var yDl = PT + ih - (Math.min(samples[i][1], maxV) / maxV) * ih;
+		var yUl = PT + ih - (Math.min(samples[i][2], maxV) / maxV) * ih;
+		dlPts.push(x.toFixed(1) + ',' + yDl.toFixed(1));
+		ulPts.push(x.toFixed(1) + ',' + yUl.toFixed(1));
+	}
+	var grid = '';
+	[0, 0.5, 1].forEach(function(f) {
+		var gy = PT + ih * (1 - f);
+		var gv = Math.round(maxV * f);
+		grid += '<line x1="' + PL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + gy.toFixed(1) + '" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3,3"/>';
+		grid += '<text x="' + (PL - 6) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" fill="#94a3b8" font-size="10">' + gv + '</text>';
+	});
+	return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:130px;display:block;">' +
+		grid +
+		'<polyline fill="none" stroke="#0ea5e9" stroke-width="2.2" points="' + dlPts.join(' ') + '"/>' +
+		'<polyline fill="none" stroke="#10b981" stroke-width="2.2" points="' + ulPts.join(' ') + '"/>' +
+		'<text x="' + PL + '" y="' + (H - 4) + '" fill="#94a3b8" font-size="10">-' + n + 's</text>' +
+		'<text x="' + (W - PR) + '" y="' + (H - 4) + '" text-anchor="end" fill="#94a3b8" font-size="10">现在 (Mbps)</text>' +
+		'</svg>';
+}
+
 function barPct(mbps) {
 	var n = Number(mbps) || 0;
 	if (n <= 0) return 0;
@@ -126,6 +174,9 @@ return view.extend({
 		var elMetaDir = E('span', {}, '方向: 空闲');
 		var elMetaTime = E('span', {}, '耗时: 0.0s');
 		var elMetaRetr = E('span', {}, '重传: 0');
+		var elMetaDrop = E('span', {}, '断流(<1M): 0');
+		var elContStats = E('span', { 'style': 'font-size:12px;opacity:0.8;' }, '下行 均/低: 0.0 / 0.0 · 上行 均/低: 0.0 / 0.0 Mbps');
+		var elChartBox = E('div', { 'style': 'margin-top:8px;' });
 		var elErr = E('div', { 'class': 'u60-ipf-err', 'style': 'display:none' }, '');
 
 		/* Server controls */
@@ -138,7 +189,8 @@ return view.extend({
 			var cmds = [
 				{ tag: '下行 (U60→终端)', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' -R -P 4' },
 				{ tag: '上行 (终端→U60)', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' -P 4' },
-				{ tag: '双向同时测速', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' --bidir -P 4' }
+				{ tag: '双向同时测速', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' --bidir -P 4' },
+				{ tag: '持续双向打流 (无线连续性，Ctrl+C 停止)', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' --bidir -P 4 -t 0' }
 			];
 			elCmdBox.innerHTML = '';
 			cmds.forEach(function(item) {
@@ -162,11 +214,17 @@ return view.extend({
 		var selClient = E('select', { 'style': 'min-width:170px' });
 		var inpTarget = E('input', { 'type': 'text', 'placeholder': '输入终端 IP (如 192.168.0.100)', 'style': 'min-width:175px' });
 		var inpCliPort = E('input', { 'type': 'number', 'min': '1', 'max': '65535', 'value': '5201', 'style': 'width:86px' });
-		var selDur = E('select', { 'style': 'width:86px' }, [
+		var selDur = E('select', { 'style': 'min-width:138px' }, [
 			E('option', { 'value': '5' }, '5 秒'),
 			E('option', { 'value': '8', 'selected': 'selected' }, '8 秒'),
-			E('option', { 'value': '10' }, '10 秒'),
-			E('option', { 'value': '15' }, '15 秒')
+			E('option', { 'value': '15' }, '15 秒'),
+			E('option', { 'value': '30' }, '30 秒'),
+			E('option', { 'value': '60' }, '1 分钟 (60s)'),
+			E('option', { 'value': '300' }, '5 分钟 (300s)'),
+			E('option', { 'value': '600' }, '10 分钟 (600s)'),
+			E('option', { 'value': '1800' }, '30 分钟 (1800s)'),
+			E('option', { 'value': '3600' }, '1 小时 (3600s)'),
+			E('option', { 'value': '0' }, '持续打流 (手动停止)')
 		]);
 		var selPar = E('select', { 'style': 'width:86px' }, [
 			E('option', { 'value': '1' }, '1 线程'),
@@ -234,9 +292,14 @@ return view.extend({
 			}
 
 			elMetaPeer.textContent = '对端: ' + (live.peer_ip || '--');
-			elMetaDir.textContent = '方向: ' + dirLabel(live.direction);
-			elMetaTime.textContent = '耗时: ' + fmtRate(live.elapsed_s) + 's';
+			elMetaDir.textContent = '方向: ' + dirLabel(live.direction) + (live.continuous ? ' · 持续打流' : '');
+			elMetaTime.textContent = '耗时: ' + fmtDur(live.elapsed_s) + (live.duration > 0 ? (' / ' + fmtDur(live.duration)) : '');
 			elMetaRetr.textContent = '重传: ' + (live.retrans || 0);
+			elMetaDrop.textContent = '断流(<1M): ' + (live.drop_cnt || 0);
+			elMetaDrop.style.color = (live.drop_cnt > 0) ? '#ef4444' : '';
+			elContStats.textContent = '下行 均/低: ' + fmtRate(live.down_avg) + ' / ' + fmtRate(live.down_min) +
+				' · 上行 均/低: ' + fmtRate(live.up_avg) + ' / ' + fmtRate(live.up_min) + ' Mbps';
+			elChartBox.innerHTML = buildSparklineSvg(live.samples || []);
 
 			if (live.error) {
 				elErr.textContent = '提示: ' + live.error;
@@ -304,8 +367,10 @@ return view.extend({
 				ui.addNotification(null, E('p', '请先选择或输入目标终端 IP 地址（终端需已运行 iperf3 -s）'), 'warning');
 				return;
 			}
+			var durVal = parseInt(selDur.value, 10);
+			if (isNaN(durVal)) durVal = 8;
 			btnCliStart.disabled = true;
-			callClientStart(target, Number(inpCliPort.value) || 5201, Number(selDur.value) || 8, Number(selPar.value) || 4, selMode.value)
+			callClientStart(target, Number(inpCliPort.value) || 5201, durVal, Number(selPar.value) || 4, selMode.value)
 				.then(function(res) {
 					if (res && res.ok === false && res.error) {
 						ui.addNotification(null, E('p', res.error), 'warning');
@@ -359,9 +424,18 @@ return view.extend({
 
 			/* Live Meta Bar */
 			E('div', { 'class': 'u60-ipf-meta' }, [
-				elStatusBadge, elMetaDir, elMetaPeer, elMetaTime, elMetaRetr
+				elStatusBadge, elMetaDir, elMetaPeer, elMetaTime, elMetaRetr, elMetaDrop
 			]),
 			elErr,
+
+			/* Real-Time Wireless Continuity Chart */
+			E('div', { 'class': 'u60-ipf-card', 'style': 'margin-bottom:16px;' }, [
+				E('div', { 'class': 'u60-ipf-label' }, [
+					E('span', {}, '无线连续性实时曲线（蓝=下行 · 绿=上行）'),
+					elContStats
+				]),
+				elChartBox
+			]),
 
 			/* Mode 1: Server Mode + Mode 2: Client Mode */
 			E('div', { 'class': 'u60-ipf-grid' }, [
