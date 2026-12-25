@@ -19,10 +19,13 @@ jobs:
             apk add --no-cache python3 gcc musl-dev linux-headers freetype-dev freetype-static zlib-dev zlib-static libpng-dev libpng-static brotli-dev brotli-static bzip2-dev bzip2-static binutils
             python3 self/tools/patch-native-screen.py src/native-screen/src/ui_main.c
 
-            # 1. Build u60-stk-cat (static musl aarch64)
+            # 1. Build u60-stk-cat & u60-nfc-writer (static musl aarch64)
             gcc -std=c11 -O2 -static -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE \
               self/tools/u60-stk-cat.c -o out/u60-stk-cat
             strip out/u60-stk-cat
+            gcc -std=c11 -O2 -static -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE \
+              self/tools/u60-nfc-writer.c -o out/u60-nfc-writer
+            strip out/u60-nfc-writer
 
             # 2. Build u60-screen-ui (static musl aarch64)
             CFLAGS="-std=c11 -O2 -fno-pie -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -Isrc/native-screen/include -I/usr/include/freetype2"
@@ -34,7 +37,7 @@ jobs:
             gcc -O2 -static $OBJS -Wl,--gc-sections -lfreetype -lpng -lbrotlidec -lbrotlicommon -lbz2 -lz -lm -o out/u60-screen-ui
             strip out/u60-screen-ui
             ls -lh out/
-            (cd out && sha256sum u60-stk-cat u60-screen-ui > SHA256SUMS && cat SHA256SUMS)
+            (cd out && sha256sum u60-stk-cat u60-nfc-writer u60-screen-ui > SHA256SUMS && cat SHA256SUMS)
           '
 
       - name: Upload binaries
