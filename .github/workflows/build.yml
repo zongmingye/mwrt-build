@@ -103,6 +103,9 @@ jobs:
           "$CC" -O2 -Wall -Wextra -pthread "$REPO_ROOT/../self/tools/u60-usb-headset.c" -o "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-usb-headset"
           "$STRIP" "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-usb-headset"
           chmod 0755 "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-usb-headset"
+          "$CC" -O2 -Wall -Wextra "$REPO_ROOT/../self/tools/u60-nfc-writer.c" -o "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-nfc-writer"
+          "$STRIP" "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-nfc-writer"
+          chmod 0755 "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-nfc-writer"
           ''' + anchor2
           assert anchor2 in s, 'package-mwrt-installer.py anchor not found in build-from-source.sh'
           s = s.replace(anchor2, inject2, 1)
@@ -179,7 +182,15 @@ jobs:
 
           cp ../self/tools/u60-weather-ctl rootfs-overlay/usr/sbin/u60-weather-ctl
           cp ../self/tools/u60-clash-ctl rootfs-overlay/usr/sbin/u60-clash-ctl
-          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-clash-ctl
+          cp ../self/tools/u60-nfc-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl
+          cp ../self/tools/u60-nfc/u60.nfc rootfs-overlay/usr/libexec/rpcd/u60.nfc
+          cp ../self/tools/u60-nfc/luci-app-u60-nfc.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json
+          cp ../self/tools/u60-nfc/luci-app-u60-nfc-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json
+          cp ../self/tools/u60-nfc/nfc.js rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
+          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-clash-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl rootfs-overlay/usr/libexec/rpcd/u60.nfc
+          chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json \
+                     rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json \
+                     rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
           cat > rootfs-overlay/etc/init.d/u60-weather <<'WXINIT'
           #!/bin/sh /etc/rc.common
           START=94
@@ -286,7 +297,7 @@ jobs:
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
           # Verify all custom features are present & zero Bluetooth config leaked
-          for sym in SUB_CLASH SUB_WEATHER SUB_STK SUB_DIALER ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_CLASH_MODE ACT_CLASH_NODE ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+          for sym in SUB_NFC SUB_CLASH SUB_WEATHER SUB_STK SUB_DIALER ACT_NFC_MODE ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_CLASH_MODE ACT_CLASH_NODE ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
           done
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
@@ -328,6 +339,10 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' || { echo "missing pcap.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-weather-ctl$' || { echo "missing u60-weather-ctl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-clash-ctl$' || { echo "missing u60-clash-ctl in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-writer$' || { echo "missing u60-nfc-writer in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-ctl$' || { echo "missing u60-nfc-ctl in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.nfc$' || { echo "missing u60.nfc in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/nfc.js$' || { echo "missing nfc.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/S94u60-weather$' || { echo "missing S94u60-weather in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-weather$' || { echo "missing K10u60-weather in installer"; exit 1; }
           if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd'; then echo "unexpected Bluetooth files in installer"; exit 1; fi
