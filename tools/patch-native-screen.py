@@ -20,10 +20,10 @@ inc_anchor = "#include <sys/socket.h>"
 assert inc_anchor in s, "missing sys/socket.h anchor"
 s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h\"", 1)
 
-# 1b. Add SUB_DIALER enum value (resilient to new upstream SUB_* items)
+# 1b. Add SUB_STK & SUB_DIALER enum values (resilient to new upstream SUB_* items)
 m_sub = re.search(r"(SUB_LATENCY\s*=\s*22,[\s\S]*?)(\n\};)", s)
 assert m_sub, "missing SUB_LATENCY enum block"
-s = s[:m_sub.start(2)] + "\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
+s = s[:m_sub.start(2)] + "\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
 
 # 2. Add new ACT_* enum values (resilient to new upstream ACT_* items)
 m_act = re.search(r"(ACT_CHPROBE_SELECT_CH,[\s\S]*?)(\n\};)", s)
@@ -35,6 +35,8 @@ s = s[:m_act.start(2)] + """
     ACT_STK_OK,
     ACT_STK_CANCEL,
     ACT_STK_ITEM,
+    ACT_STK_PAGE,
+    ACT_STK_MENU_SEL,
     ACT_SMS_POPUP_CLOSE,
     ACT_SMS_POPUP_OPEN,
     ACT_SMS_POPUP_DEL,
@@ -65,9 +67,10 @@ s = s.replace(nav_anchor, """    char     toast[96];
     uint32_t stk_deadline;
     char     stk_text[512];
     char     stk_pin[24];
+    int      stk_page;
     int      stk_item_cnt;
-    int      stk_item_ids[8];
-    char     stk_item_labels[8][64];
+    int      stk_item_ids[16];
+    char     stk_item_labels[16][64];
     /* Incoming SMS popup modal state */
     int      sms_popup_open;
     uint32_t sms_popup_until;
@@ -157,6 +160,7 @@ static void voice_dtmf_async(char digit)
 }
 
 static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th);
+static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
 
 static int g_stk_fd = -1;
 
@@ -222,12 +226,13 @@ static int stk_poll_read(ui_nav_t *nv, uint32_t now_ms)
     memset(nv->stk_pin, 0, sizeof(nv->stk_pin));
     if (!json_get(line, "text", nv->stk_text, sizeof(nv->stk_text)))
         snprintf(nv->stk_text, sizeof(nv->stk_text), "SIM 快捷确认");
-    /* Parse optional items array for SELECT_ITEM (0x24) */
+    /* Parse optional items array for SELECT_ITEM (0x24), up to 16 items */
+    nv->stk_page = 0;
     nv->stk_item_cnt = 0;
     const char *it = strstr(line, "\\"items\\":[");
     if (it) {
         const char *q = it + 9;
-        while (*q && *q != ']' && nv->stk_item_cnt < 8) {
+        while (*q && *q != ']' && nv->stk_item_cnt < 16) {
             const char *obj = strchr(q, '{');
             if (!obj) break;
             const char *end = strchr(obj, '}');
@@ -433,18 +438,53 @@ static void draw_stk_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, co
                          ok_ready ? RGB(255, 255, 255) : th->txt_muted, 255, ALIGN_CENTER);
         gfx_hit_add(g, 166, 404, 132, 46, ACT_STK_OK, 0);
     } else if (nv->stk_cmd == 0x24 && nv->stk_item_cnt > 0) {
-        /* SELECT_ITEM */
+        /* SELECT_ITEM with pagination (6 items per page, supports up to 16 items) */
         gfx_text_vcenter(g, FONT_UI, 14, 22, 62, nv->stk_text[0] ? nv->stk_text : "请选择操作", th->txt_main, 255, ALIGN_LEFT);
-        int show = nv->stk_item_cnt > 6 ? 6 : nv->stk_item_cnt;
-        for (int i = 0; i < show; i++) {
-            int by = 86 + i * 50;
+        int per_page = 6;
+        int total_pages = (nv->stk_item_cnt + per_page - 1) / per_page;
+        if (total_pages < 1) total_pages = 1;
+        int page = nv->stk_page;
+        if (page < 0) page = 0;
+        if (page >= total_pages) page = total_pages - 1;
+        int start = page * per_page;
+        int end = start + per_page;
+        if (end > nv->stk_item_cnt) end = nv->stk_item_cnt;
+        for (int i = start; i < end; i++) {
+            int row = i - start;
+            int by = 86 + row * 50;
             gfx_round_rect(g, 20, by, 280, 42, 12, RGB(30, 41, 59), 225, th->txt_sub, 85);
-            gfx_text_vcenter(g, FONT_UI, 14, 34, by + 21, nv->stk_item_labels[i], th->txt_main, 255, ALIGN_LEFT);
+            char item_line[80];
+            snprintf(item_line, sizeof(item_line), "%d. %s", i + 1, nv->stk_item_labels[i]);
+            gfx_text_vcenter(g, FONT_UI, 14, 34, by + 21, item_line, th->txt_main, 255, ALIGN_LEFT);
             gfx_hit_add(g, 20, by, 280, 42, ACT_STK_ITEM, nv->stk_item_ids[i]);
         }
-        gfx_round_rect(g, 22, 404, 276, 46, 14, RGB(51, 65, 85), 235, th->txt_sub, 90);
-        gfx_text_vcenter(g, FONT_UI, 15, 160, 427, "取消", th->txt_main, 255, ALIGN_CENTER);
-        gfx_hit_add(g, 22, 404, 276, 46, ACT_STK_CANCEL, 0);
+        if (total_pages > 1) {
+            int has_prev = (page > 0);
+            int has_next = (page + 1 < total_pages);
+            gfx_round_rect(g, 20, 404, 84, 46, 14,
+                           has_prev ? RGB(30, 41, 59) : RGB(15, 23, 42),
+                           has_prev ? 235 : 140, th->txt_sub, has_prev ? 95 : 40);
+            gfx_text_vcenter(g, FONT_UI, 13, 62, 427, "上一页",
+                             has_prev ? th->txt_main : th->txt_muted, 255, ALIGN_CENTER);
+            if (has_prev) gfx_hit_add(g, 20, 404, 84, 46, ACT_STK_PAGE, -1);
+
+            char clbl[24];
+            snprintf(clbl, sizeof(clbl), "取消 %d/%d", page + 1, total_pages);
+            gfx_round_rect(g, 112, 404, 96, 46, 14, RGB(51, 65, 85), 235, th->txt_sub, 90);
+            gfx_text_vcenter(g, FONT_UI, 13, 160, 427, clbl, th->txt_main, 255, ALIGN_CENTER);
+            gfx_hit_add(g, 112, 404, 96, 46, ACT_STK_CANCEL, 0);
+
+            gfx_round_rect(g, 216, 404, 84, 46, 14,
+                           has_next ? th->accent : RGB(15, 23, 42),
+                           has_next ? 230 : 140, has_next ? th->accent : th->txt_sub, has_next ? 255 : 40);
+            gfx_text_vcenter(g, FONT_UI, 13, 258, 427, "下一页",
+                             has_next ? RGB(255, 255, 255) : th->txt_muted, 255, ALIGN_CENTER);
+            if (has_next) gfx_hit_add(g, 216, 404, 84, 46, ACT_STK_PAGE, 1);
+        } else {
+            gfx_round_rect(g, 22, 404, 276, 46, 14, RGB(51, 65, 85), 235, th->txt_sub, 90);
+            gfx_text_vcenter(g, FONT_UI, 15, 160, 427, "取消", th->txt_main, 255, ALIGN_CENTER);
+            gfx_hit_add(g, 22, 404, 276, 46, ACT_STK_CANCEL, 0);
+        }
     } else {
         /* Mode 1 (消息认证) or Mode 2 (一键认证): DISPLAY_TEXT / GET_INKEY */
         int text_y = 74;
@@ -467,6 +507,109 @@ static void draw_stk_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, co
         gfx_text_vcenter(g, FONT_UI, 15, 232, 427, "确定", RGB(255, 255, 255), 255, ALIGN_CENTER);
         gfx_hit_add(g, 166, 404, 132, 46, ACT_STK_OK, 0);
     }
+}
+
+static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
+{
+    int y = 70;
+    int online = (g_stk_fd >= 0);
+
+    /* Status Card */
+    gfx_glass_card(g, 10, y, 300, 56, 14, online);
+    gfx_round_rect(g, 20, y + 12, 32, 32, 8,
+                   online ? RGB(14, 165, 233) : RGB(100, 116, 139), 225, RGB(255, 255, 255), 40);
+    gfx_text_vcenter(g, FONT_UI, 12, 36, y + 28, "STK", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    gfx_text_vcenter(g, FONT_UI, 14, 62, y + 20,
+                     online ? "SIM 卡应用服务已就绪" : "SIM 卡应用服务未连接",
+                     th->txt_main, 255, ALIGN_LEFT);
+    {
+        char sub[64];
+        if (!strcmp(s->sim_state, "absent") || !s->iccid[0])
+            snprintf(sub, sizeof(sub), "未检测到 SIM 卡");
+        else
+            snprintf(sub, sizeof(sub), "点击下方菜单直接唤起 SIM 卡 STK 应用");
+        gfx_text_vcenter(g, FONT_UI, 11, 62, y + 39, sub,
+                         online ? RGB(125, 211, 252) : th->txt_muted, 235, ALIGN_LEFT);
+    }
+    y += 66;
+
+    /* Load dynamically cached SETUP_MENU items from /tmp/u60-stk-menu.json if available */
+    int ids[12];
+    char labels[12][64];
+    int cnt = 0;
+    int has_129 = 0, has_1 = 0;
+    FILE *fp = fopen("/tmp/u60-stk-menu.json", "r");
+    if (fp) {
+        char buf[2048];
+        size_t nr = fread(buf, 1, sizeof(buf) - 1, fp);
+        fclose(fp);
+        buf[nr] = '\\0';
+        const char *it = strstr(buf, "\\"items\\":[");
+        if (it) {
+            const char *q = it + 9;
+            while (*q && *q != ']' && cnt < 12) {
+                const char *obj = strchr(q, '{');
+                if (!obj) break;
+                const char *end = strchr(obj, '}');
+                if (!end) break;
+                char seg[160];
+                size_t slen = (size_t)(end - obj + 1);
+                if (slen >= sizeof(seg)) slen = sizeof(seg) - 1;
+                memcpy(seg, obj, slen);
+                seg[slen] = '\\0';
+                int id = (int)json_get_int(seg, "id", 0);
+                char lbl[64] = "";
+                if (id > 0 && json_get(seg, "label", lbl, sizeof(lbl))) {
+                    ids[cnt] = id;
+                    snprintf(labels[cnt], 64, "%s", lbl);
+                    if (id == 129) has_129 = 1;
+                    if (id == 1)   has_1 = 1;
+                    cnt++;
+                }
+                q = end + 1;
+            }
+        }
+    }
+
+    /* Render dynamic items from SIM SETUP_MENU */
+    for (int i = 0; i < cnt; i++) {
+        gfx_glass_card(g, 10, y, 300, 58, 14, i == 0);
+        gfx_text_vcenter(g, FONT_UI, 15, 24, y + 21, labels[i], th->txt_main, 255, ALIGN_LEFT);
+        char msub[48];
+        snprintf(msub, sizeof(msub), "SIM 卡菜单 #%d · 点击打开", ids[i]);
+        gfx_text_vcenter(g, FONT_UI, 11, 24, y + 41, msub, th->txt_sub, 235, ALIGN_LEFT);
+        gfx_chevron_right(g, 292.0f, (float)(y + 29), 4.0f, th->txt_sub, 230);
+        gfx_hit_add(g, 10, y, 300, 58, ACT_STK_MENU_SEL, ids[i]);
+        y += 66;
+    }
+
+    /* Quick-launch entries if SIM boot-time SETUP_MENU wasn't cached */
+    if (!has_129) {
+        gfx_glass_card(g, 10, y, 300, 62, 14, 1);
+        gfx_round_rect(g, 20, y + 14, 34, 34, 10, RGB(16, 185, 129), 225, RGB(255, 255, 255), 40);
+        gfx_text_vcenter(g, FONT_UI, 13, 37, y + 31, "SIM", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 15, 64, y + 22, "SIM 快捷确认", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 64, y + 43, "中国移动超级 SIM · 菜单 #129", RGB(110, 231, 183), 240, ALIGN_LEFT);
+        gfx_chevron_right(g, 292.0f, (float)(y + 31), 4.2f, th->txt_sub, 235);
+        gfx_hit_add(g, 10, y, 300, 62, ACT_STK_MENU_SEL, 129);
+        y += 70;
+    }
+    if (!has_1) {
+        gfx_glass_card(g, 10, y, 300, 56, 14, 0);
+        gfx_text_vcenter(g, FONT_UI, 14, 24, y + 20, "通用 SIM 卡主菜单", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 24, y + 39, "联通 / 电信 / 其他运营商 · 菜单 #1", th->txt_muted, 230, ALIGN_LEFT);
+        gfx_chevron_right(g, 292.0f, (float)(y + 28), 4.0f, th->txt_sub, 220);
+        gfx_hit_add(g, 10, y, 300, 56, ACT_STK_MENU_SEL, 1);
+        y += 64;
+    }
+
+    /* Info Hint Card */
+    gfx_glass_card(g, 10, y, 300, 82, 14, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 20, "支持常用功能（打开后自动分页展示）：", th->txt_sub, 245, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 42, "• PIN认证模式设置 · 密码修改 · 提示音设置", th->txt_muted, 235, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 62, "• 卡信息上报 · 卡应用状态 · 版本信息 · 恢复网络", th->txt_muted, 235, ALIGN_LEFT);
+    y += 92;
+    return y;
 }
 
 static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th)
@@ -667,6 +810,26 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         nv->stk_open = 0;
         break;
     }
+    case ACT_STK_PAGE: {
+        int total_pages = (nv->stk_item_cnt + 5) / 6;
+        if (total_pages < 1) total_pages = 1;
+        nv->stk_page += param;
+        if (nv->stk_page < 0) nv->stk_page = 0;
+        if (nv->stk_page >= total_pages) nv->stk_page = total_pages - 1;
+        break;
+    }
+    case ACT_STK_MENU_SEL: {
+        stk_try_connect();
+        if (g_stk_fd < 0) {
+            show_toast(nv, "SIM 卡应用服务未就绪", now_ms);
+        } else {
+            char cmd[32];
+            snprintf(cmd, sizeof(cmd), "MENU_SEL %d\\n", param);
+            stk_send_reply(cmd);
+            show_toast(nv, "正在唤起 SIM 卡菜单...", now_ms);
+        }
+        break;
+    }
     case ACT_STK_CANCEL:
         stk_send_reply("CANCEL\\n");
         memset(nv->stk_pin, 0, sizeof(nv->stk_pin));
@@ -818,11 +981,29 @@ s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
 
 title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
 assert title_anchor in s, "missing SUB_BARK title anchor"
-s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
+s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
 
 disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;"
 assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
-s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+
+# 6c2. Add Card 5: SIM 卡应用 (STK) right below 语音通话与留言 in draw_sub_tools()
+tools_end_anchor = """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN_SUB, SUB_VOICE_LOG);
+    gfx_hit_add(g, 246, 374, 64, 86, ACT_VOICE_TOGGLE, 0);
+    return 468;"""
+assert tools_end_anchor in s, "missing draw_sub_tools end anchor"
+s = s.replace(tools_end_anchor, """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN_SUB, SUB_VOICE_LOG);
+    gfx_hit_add(g, 246, 374, 64, 86, ACT_VOICE_TOGGLE, 0);
+
+    /* Card 5: SIM Toolkit (STK) Application Menu (y=470, h=74) */
+    gfx_glass_card(g, 10, 470, 300, 74, 16, g_stk_fd >= 0);
+    gfx_round_rect(g, 22, 491, 32, 32, 8, RGB(14, 165, 233), 225, RGB(255, 255, 255), 40);
+    gfx_text_vcenter(g, FONT_UI, 11, 38, 507, "STK", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    gfx_text_vcenter(g, FONT_UI, 14, 64, 498, "SIM 卡应用 (STK)", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 12, 64, 520, "SIM 快捷确认 · 菜单查询与设置 ›", th->txt_sub, 240, ALIGN_LEFT);
+    gfx_chevron_right(g, 293.0f, 507.0f, 3.6f, th->txt_muted, 210);
+    gfx_hit_add(g, 10, 470, 300, 74, ACT_OPEN_SUB, SUB_STK);
+    return 552;""", 1)
 
 # 6d. Enhance draw_call_modal: add In-Call DTMF keypad + green Answer button + USB headset status
 call_start_anchor = "    gfx_glass_card(g, 16, 74, 288, 330, 24, 1);"
