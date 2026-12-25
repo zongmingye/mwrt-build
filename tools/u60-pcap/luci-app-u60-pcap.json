@@ -1,0 +1,13 @@
+{
+	"admin/network/u60pcap": {
+		"title": "抓包分析 (tcpdump)",
+		"order": 8,
+		"action": {
+			"type": "view",
+			"path": "u60/pcap"
+		},
+		"depends": {
+			"acl": [ "luci-app-u60-pcap" ]
+		}
+	}
+}
