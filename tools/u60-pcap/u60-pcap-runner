@@ -1,0 +1,217 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+const PCAP_DIR   = '/tmp/u60-pcap';
+const STATE_FILE = '/tmp/u60-pcap/status.json';
+const PID_FILE   = '/tmp/u60-pcap/runner.pid';
+
+fs.mkdir(PCAP_DIR, 0o755);
+
+function read_json(p) {
+	let d = fs.readfile(p);
+	if (!d) return null;
+	try { return json(d); } catch (e) { return null; }
+}
+
+function write_json(p, obj) {
+	fs.writefile(p + '.tmp', sprintf('%J\n', obj));
+	fs.rename(p + '.tmp', p);
+}
+
+function pid_alive(pid) {
+	if (!pid || pid <= 0) return false;
+	return fs.access('/proc/' + pid, 'r') == true;
+}
+
+function shell_quote(s) {
+	return "'" + replace(s ?? '', "'", "'\\''") + "'";
+}
+
+function sanitize_bpf(s) {
+	if (!s) return '';
+	s = trim(s);
+	/* Allow only safe BPF characters, no shell metacharacters */
+	s = replace(s, /[^A-Za-z0-9.:\/ ()!&|=<>_-]/g, '');
+	return s;
+}
+
+function sanitize_iface(s) {
+	if (!s || s == 'any') return 'any';
+	s = replace(s, /[^A-Za-z0-9._-]/g, '');
+	return s || 'any';
+}
+
+function build_bpf(ip, port, proto, custom) {
+	let parts = [];
+	ip = replace(trim(ip ?? ''), /[^0-9a-fA-F.:\/]/g, '');
+	port = replace(trim(port ?? ''), /[^0-9-]/g, '');
+	proto = trim(proto ?? 'all');
+	custom = sanitize_bpf(custom ?? '');
+
+	if (proto == 'tcp')      push(parts, 'tcp');
+	else if (proto == 'udp') push(parts, 'udp');
+	else if (proto == 'icmp') push(parts, '(icmp or icmp6)');
+	else if (proto == 'sip') push(parts, '(port 5060 or port 5061 or host 127.0.0.10 or host 127.0.0.20)');
+	else if (proto == 'dns') push(parts, 'port 53');
+
+	if (length(ip) > 0) {
+		if (index(ip, '/') >= 0) push(parts, 'net ' + ip);
+		else push(parts, 'host ' + ip);
+	}
+	if (length(port) > 0) {
+		if (index(port, '-') >= 0) push(parts, 'portrange ' + port);
+		else push(parts, 'port ' + port);
+	}
+	if (length(custom) > 0) {
+		push(parts, '(' + custom + ')');
+	}
+	return join(' and ', parts);
+}
+
+function stop_capture() {
+	let st = read_json(STATE_FILE);
+	let rpid = int(trim(fs.readfile(PID_FILE) ?? '0'));
+	if (st && st.tcpdump_pid && pid_alive(st.tcpdump_pid)) {
+		system(['kill', '-TERM', '' + st.tcpdump_pid]);
+	}
+	if (rpid > 0 && pid_alive(rpid)) {
+		system(['kill', '-TERM', '' + rpid]);
+	}
+	/* Also ensure any child tcpdump writing into /tmp/u60-pcap stops cleanly */
+	let p = fs.popen("pgrep -f '/tmp/u60-pcap/' 2>/dev/null", 'r');
+	if (p) {
+		let out = p.read('all'); p.close();
+		for (let line in split(trim(out ?? ''), '\n')) {
+			let cp = int(line);
+			if (cp > 0 && cp != int(fs.readlink('/proc/self') ?? 0))
+				system(['kill', '-TERM', '' + cp]);
+		}
+	}
+	fs.unlink(PID_FILE);
+	if (st) {
+		st.running = false;
+		st.tcpdump_pid = 0;
+		let fi = st.file ? fs.stat(PCAP_DIR + '/' + st.file) : null;
+		st.size_bytes = fi ? fi.size : (st.size_bytes ?? 0);
+		write_json(STATE_FILE, st);
+	}
+}
+
+let action = ARGV[0] ?? '';
+
+if (action == 'stop') {
+	stop_capture();
+	exit(0);
+}
+
+if (action == 'run') {
+	let iface   = sanitize_iface(ARGV[1] ?? 'any');
+	let ip      = ARGV[2] ?? '';
+	let port    = ARGV[3] ?? '';
+	let proto   = ARGV[4] ?? 'all';
+	let max_mb  = int(ARGV[5] ?? 20);
+	let max_sec = int(ARGV[6] ?? 120);
+	let use_ims = int(ARGV[7] ?? 1);
+	let custom  = ARGV[8] ?? '';
+
+	if (max_mb < 1) max_mb = 1;
+	if (max_mb > 200) max_mb = 200;
+	if (max_sec < 5) max_sec = 5;
+	if (max_sec > 3600) max_sec = 3600;
+
+	let bpf = build_bpf(ip, port, proto, custom);
+	let t = localtime();
+	let fname = sprintf('cap-%04d%02d%02d-%02d%02d%02d-%s.pcap',
+		t.year, t.mon, t.mday, t.hour, t.min, t.sec,
+		replace(iface, /[^A-Za-z0-9_-]/g, '_'));
+	let fpath = PCAP_DIR + '/' + fname;
+	let my_pid = int(fs.readlink('/proc/self') ?? 0);
+	fs.writefile(PID_FILE, '' + my_pid + '\n');
+
+	let bin = (use_ims && fs.access('/usr/bin/tcpdump-full', 'x')) ? '/usr/bin/tcpdump-full' : '/usr/bin/tcpdump';
+	let cmd = sprintf('%s -i %s -s 0 -U -w %s', bin, shell_quote(iface), shell_quote(fpath));
+	if (length(bpf) > 0) {
+		cmd += ' ' + bpf;
+	}
+	let err_log = PCAP_DIR + '/last.err';
+	let child_pid_file = PCAP_DIR + '/tcpdump.pid';
+	let start_ts = time();
+
+	/* Launch tcpdump in background and capture its PID */
+	system(sprintf('sh -c %s', shell_quote(
+		sprintf('(%s) >/dev/null 2>%s & echo $! > %s', cmd, shell_quote(err_log), shell_quote(child_pid_file))
+	)));
+
+	sleep(300);
+	let tpid = int(trim(fs.readfile(child_pid_file) ?? '0'));
+
+	let st = {
+		running: true,
+		runner_pid: my_pid,
+		tcpdump_pid: tpid,
+		file: fname,
+		iface: iface,
+		filter: bpf,
+		use_ims: use_ims ? true : false,
+		max_mb: max_mb,
+		max_sec: max_sec,
+		start_ts: start_ts,
+		elapsed: 0,
+		size_bytes: 0,
+		stop_reason: '',
+		error: ''
+	};
+	write_json(STATE_FILE, st);
+
+	let max_bytes = max_mb * 1024 * 1024;
+	let reason = 'completed';
+
+	while (true) {
+		sleep(500);
+		let elapsed = time() - start_ts;
+		let fi = fs.stat(fpath);
+		let sz = fi ? fi.size : 0;
+
+		if (!pid_alive(tpid)) {
+			reason = 'exited';
+			let el = trim(fs.readfile(err_log) ?? '');
+			if (sz == 0 && length(el) > 0) st.error = el;
+			st.elapsed = elapsed;
+			st.size_bytes = sz;
+			break;
+		}
+		if (sz >= max_bytes) {
+			reason = sprintf('已达到大小上限 (%d MB)', max_mb);
+			system(['kill', '-TERM', '' + tpid]);
+			sleep(600);
+			if (pid_alive(tpid)) system(['kill', '-KILL', '' + tpid]);
+			fi = fs.stat(fpath);
+			st.elapsed = elapsed;
+			st.size_bytes = fi ? fi.size : sz;
+			break;
+		}
+		if (elapsed >= max_sec) {
+			reason = sprintf('已达到时长上限 (%d 秒)', max_sec);
+			system(['kill', '-TERM', '' + tpid]);
+			sleep(600);
+			if (pid_alive(tpid)) system(['kill', '-KILL', '' + tpid]);
+			fi = fs.stat(fpath);
+			st.elapsed = elapsed;
+			st.size_bytes = fi ? fi.size : sz;
+			break;
+		}
+		st.elapsed = elapsed;
+		st.size_bytes = sz;
+		write_json(STATE_FILE, st);
+	}
+
+	st.running = false;
+	st.tcpdump_pid = 0;
+	st.stop_reason = reason;
+	write_json(STATE_FILE, st);
+	fs.unlink(PID_FILE);
+	fs.unlink(child_pid_file);
+	exit(0);
+}
