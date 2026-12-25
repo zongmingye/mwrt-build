@@ -1,0 +1,171 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+const PCAP_DIR   = '/tmp/u60-pcap';
+const STATE_FILE = '/tmp/u60-pcap/status.json';
+const RUNNER     = '/usr/sbin/u60-pcap-runner';
+
+fs.mkdir(PCAP_DIR, 0o755);
+
+function read_json(p) {
+	let d = fs.readfile(p);
+	if (!d) return null;
+	try { return json(d); } catch (e) { return null; }
+}
+
+function pid_alive(pid) {
+	return pid && pid > 0 && fs.access('/proc/' + pid, 'r') == true;
+}
+
+function list_pcaps() {
+	let res = [];
+	let entries = fs.lsdir(PCAP_DIR) ?? [];
+	for (let name in entries) {
+		if (!match(name, /^[A-Za-z0-9._-]+\.pcap$/)) continue;
+		let st = fs.stat(PCAP_DIR + '/' + name);
+		if (!st || st.type != 'file') continue;
+		push(res, {
+			name: name,
+			size: st.size,
+			mtime: st.mtime
+		});
+	}
+	sort(res, (a, b) => b.mtime - a.mtime);
+	return res;
+}
+
+function list_ifaces() {
+	let res = ['any', 'br-lan', 'rmnet_data0', 'wlan2', 'lo'];
+	let seen = {};
+	for (let x in res) seen[x] = true;
+	let net = fs.lsdir('/sys/class/net') ?? [];
+	sort(net);
+	for (let n in net) {
+		if (!seen[n]) {
+			seen[n] = true;
+			push(res, n);
+		}
+	}
+	return res;
+}
+
+function tmp_free_mb() {
+	let p = fs.popen("df -m /tmp 2>/dev/null | awk 'NR==2{print $4}'", 'r');
+	if (!p) return 0;
+	let v = int(trim(p.read('all') ?? '0'));
+	p.close();
+	return v;
+}
+
+function shell_quote(s) {
+	return "'" + replace(s ?? '', "'", "'\\''") + "'";
+}
+
+const methods = {
+	status: {
+		call: function() {
+			let st = read_json(STATE_FILE) ?? { running: false };
+			if (st.running && !pid_alive(st.runner_pid) && !pid_alive(st.tcpdump_pid)) {
+				st.running = false;
+			}
+			return {
+				capture: st,
+				files: list_pcaps(),
+				ifaces: list_ifaces(),
+				tmp_free_mb: tmp_free_mb()
+			};
+		}
+	},
+	start: {
+		args: {
+			iface: 'any',
+			ip: '',
+			port: '',
+			proto: 'all',
+			max_mb: 32,
+			max_sec: 120,
+			use_ims: 1,
+			custom: ''
+		},
+		call: function(req) {
+			let st = read_json(STATE_FILE);
+			if (st && st.running && (pid_alive(st.runner_pid) || pid_alive(st.tcpdump_pid))) {
+				return { ok: false, error: '已有抓包任务正在运行，请先停止' };
+			}
+			let a = req.args ?? {};
+			let cmd = sprintf(
+				'(%s run %s %s %s %s %d %d %d %s) >/dev/null 2>&1 </dev/null &',
+				RUNNER,
+				shell_quote(a.iface ?? 'any'),
+				shell_quote(a.ip ?? ''),
+				shell_quote(a.port ?? ''),
+				shell_quote(a.proto ?? 'all'),
+				int(a.max_mb ?? 20),
+				int(a.max_sec ?? 120),
+				int(a.use_ims ?? 1),
+				shell_quote(a.custom ?? '')
+			);
+			system(cmd);
+			return { ok: true };
+		}
+	},
+	stop: {
+		call: function() {
+			system([RUNNER, 'stop']);
+			return { ok: true };
+		}
+	},
+	delete: {
+		args: { name: '' },
+		call: function(req) {
+			let name = req.args?.name ?? '';
+			if (!match(name, /^[A-Za-z0-9._-]+\.pcap$/)) {
+				return { ok: false, error: '非法文件名' };
+			}
+			let st = read_json(STATE_FILE);
+			if (st && st.running && st.file == name) {
+				return { ok: false, error: '正在写入中的文件不可删除，请先停止抓包' };
+			}
+			fs.unlink(PCAP_DIR + '/' + name);
+			return { ok: true };
+		}
+	},
+	delete_all: {
+		call: function() {
+			let st = read_json(STATE_FILE);
+			let active = (st && st.running) ? (st.file ?? '') : '';
+			let removed = 0;
+			for (let f in list_pcaps()) {
+				if (f.name == active) continue;
+				fs.unlink(PCAP_DIR + '/' + f.name);
+				removed++;
+			}
+			return { ok: true, removed: removed };
+		}
+	}
+};
+
+if (ARGV[0] == 'list') {
+	let desc = {};
+	for (let k, v in methods) desc[k] = v.args ?? {};
+	print(sprintf('%J\n', desc));
+	exit(0);
+}
+
+if (ARGV[0] == 'call') {
+	let fn = methods[ARGV[1]];
+	if (!fn) {
+		print(sprintf('%J\n', { ok: false, error: 'unknown method' }));
+		exit(1);
+	}
+	let raw = fs.stdin.read('all');
+	let args = {};
+	if (raw && length(trim(raw)) > 0) {
+		try { args = json(raw); } catch (e) {}
+	}
+	let out = fn.call({ args: args });
+	print(sprintf('%J\n', out ?? {}));
+	exit(0);
+}
