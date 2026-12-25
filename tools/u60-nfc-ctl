@@ -109,8 +109,11 @@ function build_ndef_record(tnf, type_str, payload_str) {
 }
 
 function encode_ndef_uri(uri) {
-	uri = trim(uri ?? '');
+	/* Strip accidental whitespace (iOS NFC background reading silently ignores URIs with spaces) */
+	uri = replace(trim(uri ?? ''), /\s+/g, '');
 	if (!length(uri)) uri = 'https://example.com';
+	if (index(uri, '://') < 0 && substr(uri, 0, 4) != 'tel:' && substr(uri, 0, 7) != 'mailto:')
+		uri = 'https://' + uri;
 	const prefixes = [
 		[0x01, 'http://www.'],
 		[0x02, 'https://www.'],
