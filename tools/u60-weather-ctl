@@ -120,7 +120,7 @@ function detect_egress_city() {
 	/* 2. Query myip.ipip.net directly (same authoritative domestic source as u60-ctl 出口查询) */
 	let ipip = http_get('https://myip.ipip.net', '-4');
 	if (ipip) {
-		let m = match(ipip, /来自于[：:]\s*(.+)$/);
+		let m = match(ipip, /来自于(?:：|:)\s*(.+)$/);
 		if (m) {
 			let parsed = parse_cn_loc(m[1]);
 			if (parsed && parsed.city) return parsed;
