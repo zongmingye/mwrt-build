@@ -109,8 +109,8 @@ jobs:
           open(p, 'w').write(s)
           PY
 
-          # 1b. Patch native-screen/src/ui_main.c (SIM Quick Confirm + SMS popup + Dialpad)
-          #     and src/u60-voiced.c (local 16kHz PCM socket for USB Type-C headset)
+          # 1b. Patch native-screen/src/ui_main.c (SIM Quick Confirm + STK Menu + SMS popup/batch delete + Dialpad/DTMF)
+          #     and src/u60-voiced.c (local 16kHz PCM socket for USB UAC wired headset / driverless USB BT adapter)
           python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
 
@@ -124,7 +124,9 @@ jobs:
 
           start_service() {
               procd_open_instance
-              procd_set_param command /usr/sbin/u60-stk-cat
+              procd_set_param command /usr/sbin/u60-stk-cat -v
+              procd_set_param stdout 1
+              procd_set_param stderr 1
               procd_set_param respawn 3600 5 5
               procd_close_instance
           }
@@ -252,6 +254,14 @@ jobs:
           done
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
+          # Verify all custom features are present & zero Bluetooth config leaked
+          for sym in SUB_STK SUB_DIALER ACT_STK_MENU_SEL ACT_STK_PAGE ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+            grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
+          done
+          grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
+          grep -q "MENU_SEL" ../self/tools/u60-stk-cat.c || { echo "missing MENU_SEL IPC in u60-stk-cat.c"; exit 1; }
+          grep -q "^CONFIG_SND_USB_AUDIO=y$" kernel-7.3.9/kernel-7.3.9-u60pro.config || { echo "missing CONFIG_SND_USB_AUDIO=y"; exit 1; }
+          if grep -q "^CONFIG_BT=" kernel-7.3.9/kernel-7.3.9-u60pro.config; then echo "unexpected CONFIG_BT in kernel config"; exit 1; fi
       - name: Build (README step 3)
         run: |
           cd src
@@ -273,8 +283,16 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/usr/bin/u60-ims-tap$' || { echo "missing u60-ims-tap in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-stk-cat$' || { echo "missing u60-stk-cat in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-usb-headset$' || { echo "missing u60-usb-headset in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S92u60-stk-cat$' || { echo "missing S92u60-stk-cat in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-stk-cat$' || { echo "missing K10u60-stk-cat in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S93u60-usb-headset$' || { echo "missing S93u60-usb-headset in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-usb-headset$' || { echo "missing K10u60-usb-headset in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/bin/iperf3$' || { echo "missing iperf3 in installer"; exit 1; }
-          echo "[OK] Verified built-in mihomo, luci-app-openclash, tcpdump, tcpdump-full, u60-ims-tap, u60-stk-cat, u60-usb-headset, and iperf3 in installer!"
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-iperf-runner$' || { echo "missing u60-iperf-runner in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.iperf$' || { echo "missing u60.iperf in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/iperf.js$' || { echo "missing iperf.js in installer"; exit 1; }
+          if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd'; then echo "unexpected Bluetooth files in installer"; exit 1; fi
+          echo "[OK] Verified all built-in tools (Mihomo, OpenClash, tcpdump-full, u60-ims-tap, u60-stk-cat + STK UI, u60-usb-headset, iperf3 + LuCI) and zero Bluetooth bloat!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
           cd src
