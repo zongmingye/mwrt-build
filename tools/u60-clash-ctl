@@ -166,9 +166,18 @@ if (cmd == 'status') {
 	let cfg = clash_api('GET', '/configs', null);
 	if (cfg) {
 		system('uci set openclash.config.enable=0 && uci commit openclash && /etc/init.d/openclash stop >/dev/null 2>&1');
+		sleep(2000);
 	} else {
+		let cpath = uci_get('openclash.config.config_path', '');
+		if (!cpath || !fs.access(cpath, 'r')) {
+			system('/usr/share/openclash/openclash.sh >/dev/null 2>&1');
+		}
 		system('uci set openclash.config.enable=1 && uci commit openclash && /etc/init.d/openclash restart >/dev/null 2>&1');
+		/* Wait up to 15s for Mihomo API to become ready */
+		for (let w = 0; w < 10; w++) {
+			sleep(1500);
+			if (clash_api('GET', '/configs', null)) break;
+		}
 	}
-	sleep(1500);
 	exit(refresh_state());
 }
