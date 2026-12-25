@@ -1,0 +1,67 @@
+#!/bin/sh
+# u60-net-opt: Lean Wi-Fi 7 (WCN7850) IRQ affinity, TCP buffer & schedutil tuning for U60 Pro
+set -u
+
+apply_irq_affinity() {
+    # Spread ath12k PCIe MSI data-plane IRQs across CPU3 (mask 8) and CPU1 (mask 2),
+    # keeping CPU2 dedicated to IPA/GSI and CPU0 light for system tasks.
+    local idx=0
+    awk '/DP_EXT_IRQ|ce2|ce3/ { gsub(":", "", $1); print $1, $NF }' /proc/interrupts 2>/dev/null | \
+    while read -r irq name; do
+        [ -w "/proc/irq/$irq/smp_affinity" ] || continue
+        case "$name" in
+            ce2)
+                echo 8 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+                ;;
+            ce3)
+                echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+                ;;
+            DP_EXT_IRQ)
+                if [ $((idx % 2)) -eq 0 ]; then
+                    echo 8 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+                else
+                    echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+                fi
+                idx=$((idx + 1))
+                ;;
+        esac
+    done
+}
+
+apply_rps_xps() {
+    # wlan2 RX software steering across CPU0+CPU1+CPU3 (0xb), avoiding CPU2 (IPA GSI)
+    for f in /sys/class/net/wlan2/queues/rx-*/rps_cpus; do
+        [ -w "$f" ] && echo b > "$f" 2>/dev/null || true
+    done
+    for f in /sys/class/net/wlan2/queues/tx-*/xps_cpus; do
+        [ -w "$f" ] && echo 8 > "$f" 2>/dev/null || true
+    done
+    # Ensure rps_flow_cnt is enabled when rps_sock_flow_entries is configured
+    [ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 4096 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+    for f in /sys/class/net/wlan2/queues/rx-*/rps_flow_cnt; do
+        [ -w "$f" ] && echo 1024 > "$f" 2>/dev/null || true
+    done
+}
+
+apply_sysctl() {
+    sysctl -w net.ipv4.tcp_wmem="4096 131072 16777216" >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
+    sysctl -w net.core.netdev_budget=600 >/dev/null 2>&1 || true
+    sysctl -w net.core.netdev_budget_usecs=8000 >/dev/null 2>&1 || true
+}
+
+apply_cpufreq() {
+    # Keep power-efficient schedutil governor, but tighten ramp latency for burst Wi-Fi traffic
+    for f in /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us \
+             /sys/devices/system/cpu/cpufreq/policy*/schedutil/rate_limit_us \
+             /sys/devices/system/cpu/cpufreq/policy*/schedutil/up_rate_limit_us; do
+        [ -w "$f" ] && echo 500 > "$f" 2>/dev/null || true
+    done
+}
+
+apply_irq_affinity
+apply_rps_xps
+apply_sysctl
+apply_cpufreq
+exit 0
