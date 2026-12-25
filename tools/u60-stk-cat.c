@@ -51,6 +51,7 @@
 #define CAT_EVT_RECEIVE_DATA      (1u << 20)
 
 #define STK_SOCK_PATH "/tmp/u60-stk-cat.sock"
+#define STK_MENU_JSON "/tmp/u60-stk-menu.json"
 
 /* 3GPP TS 31.111 Proactive Command Types */
 #define STK_CMD_DISPLAY_TEXT       0x21
@@ -632,6 +633,28 @@ static void format_prompt_json(const stk_prompt_t *p, char *buf, size_t cap) {
     snprintf(buf + pos, cap - pos, "]}\n");
 }
 
+static void save_setup_menu_json(const stk_prompt_t *m) {
+    if (!m || m->item_count <= 0) return;
+    char jbuf[2048];
+    size_t pos = 0;
+    pos += (size_t)snprintf(jbuf + pos, sizeof(jbuf) - pos, "{\"title\":\"");
+    json_escape_append(jbuf, sizeof(jbuf), &pos, m->text);
+    pos += (size_t)snprintf(jbuf + pos, sizeof(jbuf) - pos, "\",\"items\":[");
+    for (int i = 0; i < m->item_count && pos + 20 < sizeof(jbuf); i++) {
+        if (i) jbuf[pos++] = ',';
+        pos += (size_t)snprintf(jbuf + pos, sizeof(jbuf) - pos, "{\"id\":%u,\"label\":\"", m->item_ids[i]);
+        json_escape_append(jbuf, sizeof(jbuf), &pos, m->item_labels[i]);
+        pos += (size_t)snprintf(jbuf + pos, sizeof(jbuf) - pos, "\"}");
+    }
+    snprintf(jbuf + pos, sizeof(jbuf) - pos, "]}\n");
+    FILE *fp = fopen(STK_MENU_JSON ".tmp", "w");
+    if (fp) {
+        fputs(jbuf, fp);
+        fclose(fp);
+        rename(STK_MENU_JSON ".tmp", STK_MENU_JSON);
+    }
+}
+
 static int qmi_cat_select_menu(qmi_cat_t *m, uint8_t slot, uint8_t item_id) {
     /* 3GPP TS 31.111 Menu Selection Envelope (0xD3):
      * D3 07 82 02 01 81 90 01 <item_id> */
@@ -669,9 +692,12 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
                 if (6u + raw_len <= l) {
                     stk_prompt_t menu;
                     if (parse_proactive_cmd(q + 9, raw_len, ref_id, 1, &menu)) {
-                        fprintf(stderr, "[u60-stk-cat] CACHED_SETUP_MENU: \"%s\" (%d items)\n", menu.text, menu.item_count);
-                        for (int k = 0; k < menu.item_count; k++)
-                            fprintf(stderr, "    item[%u (0x%02x)]: %s\n", menu.item_ids[k], menu.item_ids[k], menu.item_labels[k]);
+                        save_setup_menu_json(&menu);
+                        if (g_verbose) {
+                            fprintf(stderr, "[u60-stk-cat] CACHED_SETUP_MENU: \"%s\" (%d items)\n", menu.text, menu.item_count);
+                            for (int k = 0; k < menu.item_count; k++)
+                                fprintf(stderr, "    item[%u (0x%02x)]: %s\n", menu.item_ids[k], menu.item_ids[k], menu.item_labels[k]);
+                        }
                     }
                 }
             }
@@ -864,6 +890,7 @@ int main(int argc, char **argv) {
                                 continue;
                             }
                             if (next.cmd_type == STK_CMD_SETUP_MENU) {
+                                save_setup_menu_json(&next);
                                 if (auto_menu_id > 0) {
                                     int id = auto_menu_id;
                                     auto_menu_id = 0;
@@ -939,33 +966,45 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* 3. Receive reply from u60-screen-ui: "OK <input>\n" / "ITEM <id>\n" / "CANCEL\n" */
+        /* 3. Receive reply/command from u60-screen-ui:
+         *    "MENU_SEL <id>\n" | "OK <input>\n" | "ITEM <id>\n" | "CANCEL\n" */
         if (cli_idx >= 0 && (pfds[cli_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             char line[256] = {0};
             ssize_t rn = read(cli_fd, line, sizeof(line) - 1);
             if (rn <= 0) {
                 close(cli_fd);
                 cli_fd = -1;
-            } else if (cur.active) {
+            } else {
                 size_t ll = (size_t)rn;
                 while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
-                if (!strncmp(line, "OK", 2)) {
-                    const char *arg = (line[2] == ' ') ? (line + 3) : "";
-                    if (cur.uim_ref_id != 0xdeadbeef)
-                        qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
-                    else if (g_verbose)
-                        fprintf(stderr, "[u60-stk-cat] TEST-PIN received OK (len=%zu)\n", strlen(arg));
-                    memset(&cur, 0, sizeof(cur));
-                } else if (!strncmp(line, "ITEM ", 5)) {
-                    if (cur.uim_ref_id != 0xdeadbeef)
-                        qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
-                    memset(&cur, 0, sizeof(cur));
-                } else if (!strncmp(line, "CANCEL", 6)) {
-                    if (cur.uim_ref_id != 0xdeadbeef)
-                        qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
-                    else if (g_verbose)
-                        fprintf(stderr, "[u60-stk-cat] TEST-PIN received CANCEL\n");
-                    memset(&cur, 0, sizeof(cur));
+                if (!strncmp(line, "MENU_SEL ", 9)) {
+                    int mid = atoi(line + 9);
+                    if (mid > 0 && mid <= 255) {
+                        if (cur.active && cur.uim_ref_id != 0xdeadbeef) {
+                            qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                            memset(&cur, 0, sizeof(cur));
+                        }
+                        qmi_cat_select_menu(&cat, 1, (uint8_t)mid);
+                    }
+                } else if (cur.active) {
+                    if (!strncmp(line, "OK", 2)) {
+                        const char *arg = (line[2] == ' ') ? (line + 3) : "";
+                        if (cur.uim_ref_id != 0xdeadbeef)
+                            qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
+                        else if (g_verbose)
+                            fprintf(stderr, "[u60-stk-cat] TEST-PIN received OK (len=%zu)\n", strlen(arg));
+                        memset(&cur, 0, sizeof(cur));
+                    } else if (!strncmp(line, "ITEM ", 5)) {
+                        if (cur.uim_ref_id != 0xdeadbeef)
+                            qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
+                        memset(&cur, 0, sizeof(cur));
+                    } else if (!strncmp(line, "CANCEL", 6)) {
+                        if (cur.uim_ref_id != 0xdeadbeef)
+                            qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                        else if (g_verbose)
+                            fprintf(stderr, "[u60-stk-cat] TEST-PIN received CANCEL\n");
+                        memset(&cur, 0, sizeof(cur));
+                    }
                 }
                 memset(line, 0, sizeof(line));
             }
