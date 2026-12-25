@@ -153,7 +153,7 @@ return view.extend({
 					}, '下载导出');
 					var delBtn = E('button', {
 						'class': 'btn cbi-button cbi-button-remove',
-						'disabled': isActive,
+						'disabled': isActive ? true : null,
 						'click': function() {
 							callDelete(f.name).then(function(r) {
 								if (r && r.ok === false) ui.addNotification(null, E('p', r.error || '删除失败'), 'warning');
@@ -262,7 +262,7 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				E('div', { 'style': 'display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;' }, [
+				E('div', { 'style': 'display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; padding-right:4px;' }, [
 					E('h3', { 'style': 'margin:0;' }, '已保存的抓包文件 (/tmp/u60-pcap)'),
 					clearBtn
 				]),
