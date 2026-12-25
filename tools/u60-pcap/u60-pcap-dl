@@ -1,0 +1,54 @@
+#!/bin/sh
+# Authenticated .pcap downloader for U60 Pro LuCI tcpdump-full page
+PCAP_DIR="/tmp/u60-pcap"
+
+# Parse query parameters: file=...&sid=...
+FILE=""
+SID=""
+OLD_IFS="$IFS"
+IFS='&'
+for kv in $QUERY_STRING; do
+    case "$kv" in
+        file=*) FILE="${kv#file=}" ;;
+        sid=*)  SID="${kv#sid=}" ;;
+    esac
+done
+IFS="$OLD_IFS"
+
+# Also accept LuCI sysauth cookie if sid not passed
+if [ -z "$SID" ] && [ -n "$HTTP_COOKIE" ]; then
+    SID=$(printf '%s' "$HTTP_COOKIE" | sed -n 's/.*sysauth_http=\([a-fA-F0-9]*\).*/\1/p')
+    [ -z "$SID" ] && SID=$(printf '%s' "$HTTP_COOKIE" | sed -n 's/.*sysauth=\([a-fA-F0-9]*\).*/\1/p')
+fi
+
+# Verify LuCI ubus session
+if [ -z "$SID" ] || ! ubus call session get "{\"ubus_rpc_session\":\"$SID\"}" >/dev/null 2>&1; then
+    printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nForbidden\n'
+    exit 0
+fi
+
+# Strictly validate filename (no path traversal)
+case "$FILE" in
+    *[!/A-Za-z0-9._-]*|*/*|""|.*)
+        printf 'Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid filename\n'
+        exit 0
+        ;;
+    *.pcap) ;;
+    *)
+        printf 'Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid filename\n'
+        exit 0
+        ;;
+esac
+
+TARGET="$PCAP_DIR/$FILE"
+if [ ! -f "$TARGET" ]; then
+    printf 'Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nNot found\n'
+    exit 0
+fi
+
+SIZE=$(wc -c < "$TARGET" | tr -d ' ')
+printf 'Content-Type: application/vnd.tcpdump.pcap\r\n'
+printf 'Content-Disposition: attachment; filename="%s"\r\n' "$FILE"
+printf 'Content-Length: %s\r\n' "$SIZE"
+printf 'Cache-Control: no-store\r\n\r\n'
+exec cat "$TARGET"
