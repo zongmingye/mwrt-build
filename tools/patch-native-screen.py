@@ -53,6 +53,7 @@ s = s[:m_act.start(2)] + """
     ACT_VOICE_DTMF_KEY,
     ACT_WEATHER_REFRESH,
     ACT_WEATHER_CITY_TOGGLE,
+    ACT_WEATHER_PROV_SEL,
     ACT_WEATHER_CITY_SET,
     ACT_CLASH_REFRESH,
     ACT_CLASH_TOGGLE,
@@ -200,13 +201,49 @@ typedef struct {
 static wx_state_t g_wx;
 static time_t     g_wx_loaded_at = 0;
 static int        g_wx_pick_city = 0;
+static int        g_wx_pick_prov = -1;
 
-static const char *WX_CITIES[15] = {
-    "auto",
-    "北京", "上海", "广州", "深圳",
-    "杭州", "成都", "南京", "武汉",
-    "重庆", "西安", "苏州", "厦门",
-    "香港", "东京"
+typedef struct {
+    const char *prov;
+    int         cnt;
+    const char *cities[12];
+} wx_prov_t;
+
+static const wx_prov_t WX_PROVS[34] = {
+    { "北京",   1, { "北京" } },
+    { "上海",   1, { "上海" } },
+    { "天津",   1, { "天津" } },
+    { "重庆",   1, { "重庆" } },
+    { "江西",  11, { "南昌","九江","赣州","上饶","宜春","吉安","抚州","景德镇","萍乡","新余","鹰潭" } },
+    { "广东",  12, { "广州","深圳","东莞","佛山","珠海","惠州","中山","汕头","江门","湛江","肇庆","茂名" } },
+    { "浙江",  11, { "杭州","宁波","温州","嘉兴","湖州","绍兴","金华","台州","舟山","衢州","丽水" } },
+    { "江苏",  12, { "南京","苏州","无锡","常州","南通","扬州","徐州","盐城","泰州","镇江","淮安","连云港" } },
+    { "福建",   9, { "福州","厦门","泉州","漳州","莆田","宁德","三明","南平","龙岩" } },
+    { "四川",  10, { "成都","绵阳","德阳","宜宾","南充","泸州","乐山","眉山","达州","自贡" } },
+    { "湖北",  10, { "武汉","宜昌","襄阳","荆州","黄石","十堰","孝感","荆门","咸宁","黄冈" } },
+    { "湖南",  10, { "长沙","株洲","湘潭","衡阳","岳阳","常德","郴州","邵阳","益阳","张家界" } },
+    { "安徽",  10, { "合肥","芜湖","蚌埠","安庆","马鞍山","阜阳","滁州","六安","宣城","黄山" } },
+    { "山东",  10, { "济南","青岛","烟台","潍坊","临沂","济宁","淄博","威海","泰安","德州" } },
+    { "河南",  10, { "郑州","洛阳","开封","南阳","新乡","安阳","许昌","商丘","信阳","周口" } },
+    { "河北",  10, { "石家庄","唐山","保定","廊坊","邯郸","沧州","秦皇岛","张家口","承德","邢台" } },
+    { "陕西",   8, { "西安","咸阳","宝鸡","渭南","汉中","延安","榆林","安康" } },
+    { "山西",   8, { "太原","大同","晋中","运城","长治","临汾","吕梁","忻州" } },
+    { "辽宁",   8, { "沈阳","大连","鞍山","抚顺","锦州","营口","丹东","盘锦" } },
+    { "吉林",   6, { "长春","吉林","延吉","四平","通化","白山" } },
+    { "黑龙江", 6, { "哈尔滨","齐齐哈尔","大庆","牡丹江","佳木斯","绥化" } },
+    { "云南",   8, { "昆明","大理","丽江","曲靖","玉溪","红河","保山","西双版纳" } },
+    { "贵州",   6, { "贵阳","遵义","六盘水","安顺","毕节","铜仁" } },
+    { "广西",   8, { "南宁","桂林","柳州","北海","玉林","百色","梧州","钦州" } },
+    { "海南",   4, { "海口","三亚","儋州","琼海" } },
+    { "甘肃",   6, { "兰州","天水","酒泉","张掖","武威","庆阳" } },
+    { "青海",   4, { "西宁","海东","格尔木","德令哈" } },
+    { "内蒙古", 6, { "呼和浩特","包头","鄂尔多斯","赤峰","通辽","呼伦贝尔" } },
+    { "新疆",   6, { "乌鲁木齐","喀什","伊宁","克拉玛依","库尔勒","吐鲁番" } },
+    { "西藏",   4, { "拉萨","日喀则","林芝","昌都" } },
+    { "宁夏",   4, { "银川","石嘴山","吴忠","中卫" } },
+    { "香港",   1, { "香港" } },
+    { "澳门",   1, { "澳门" } },
+    { "台湾",   4, { "台北","高雄","台中","台南" } }
 };
 
 static void wx_ctl_async(const char *arg1, const char *arg2)
@@ -713,25 +750,53 @@ static int draw_sub_weather(gfx_ctx_t *g, const gfx_theme_t *th)
     int y = 70;
 
     if (g_wx_pick_city) {
-        /* City Selection Sub-view */
-        gfx_glass_card(g, 10, y, 300, 48, 14, !g_wx.is_manual);
-        gfx_text_vcenter(g, FONT_UI, 14, 24, y + 24, "自动定位（出口 IP 归属城市）",
-                         !g_wx.is_manual ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_LEFT);
-        gfx_hit_add(g, 10, y, 300, 48, ACT_WEATHER_CITY_SET, 0);
-        y += 56;
+        if (g_wx_pick_prov >= 0 && g_wx_pick_prov < 34) {
+            /* Step 2: City selection inside chosen province */
+            const wx_prov_t *pr = &WX_PROVS[g_wx_pick_prov];
+            gfx_glass_card(g, 10, y, 300, 42, 12, 0);
+            gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "‹ 返回选省份", RGB(125, 211, 252), 255, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 14, 298, y + 21, pr->prov, th->txt_main, 255, ALIGN_RIGHT);
+            gfx_hit_add(g, 10, y, 300, 42, ACT_WEATHER_PROV_SEL, -1);
+            y += 50;
 
-        for (int i = 1; i < 15; i++) {
-            int col = (i - 1) % 2;
-            int row = (i - 1) / 2;
-            int bx = 10 + col * 154;
-            int by = y + row * 48;
-            int sel = (g_wx.is_manual && strstr(g_wx.city, WX_CITIES[i]) != NULL);
-            gfx_glass_card(g, bx, by, 146, 40, 12, sel);
-            gfx_text_vcenter(g, FONT_UI, 14, bx + 73, by + 20, WX_CITIES[i],
-                             sel ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_CENTER);
-            gfx_hit_add(g, bx, by, 146, 40, ACT_WEATHER_CITY_SET, i);
+            for (int i = 0; i < pr->cnt; i++) {
+                int col = i % 2;
+                int row = i / 2;
+                int bx = 10 + col * 154;
+                int by = y + row * 46;
+                int sel = (g_wx.is_manual && strstr(g_wx.city, pr->cities[i]) != NULL);
+                gfx_glass_card(g, bx, by, 146, 38, 12, sel);
+                gfx_text_vcenter(g, FONT_UI, 14, bx + 73, by + 19, pr->cities[i],
+                                 sel ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_CENTER);
+                gfx_hit_add(g, bx, by, 146, 38, ACT_WEATHER_CITY_SET, (g_wx_pick_prov << 8) | i);
+            }
+            int rows = (pr->cnt + 1) / 2;
+            y += rows * 46 + 10;
+            return y;
         }
-        y += 7 * 48 + 8;
+
+        /* Step 1: Auto-locate + 34 Chinese Provinces/Municipalities (3-column grid) */
+        gfx_glass_card(g, 10, y, 300, 46, 14, !g_wx.is_manual);
+        gfx_text_vcenter(g, FONT_UI, 13, 24, y + 23, "自动定位（出口查询归属城市）",
+                         !g_wx.is_manual ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_LEFT);
+        gfx_hit_add(g, 10, y, 300, 46, ACT_WEATHER_CITY_SET, -1);
+        y += 54;
+
+        for (int p = 0; p < 34; p++) {
+            int col = p % 3;
+            int row = p / 3;
+            int bx = 10 + col * 102;
+            int by = y + row * 42;
+            int sel = (g_wx.is_manual && strstr(g_wx.city, WX_PROVS[p].prov) != NULL);
+            gfx_glass_card(g, bx, by, 96, 35, 10, sel);
+            gfx_text_vcenter(g, FONT_UI, 13, bx + 48, by + 17, WX_PROVS[p].prov,
+                             sel ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_CENTER);
+            if (WX_PROVS[p].cnt == 1)
+                gfx_hit_add(g, bx, by, 96, 35, ACT_WEATHER_CITY_SET, (p << 8) | 0);
+            else
+                gfx_hit_add(g, bx, by, 96, 35, ACT_WEATHER_PROV_SEL, p);
+        }
+        y += ((34 + 2) / 3) * 42 + 8;
 
         gfx_round_rect(g, 10, y, 300, 40, 12, RGB(51, 65, 85), 230, th->txt_sub, 90);
         gfx_text_vcenter(g, FONT_UI, 14, 160, y + 20, "返回天气预报", th->txt_main, 255, ALIGN_CENTER);
@@ -1290,15 +1355,34 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         break;
     case ACT_WEATHER_CITY_TOGGLE:
         g_wx_pick_city = !g_wx_pick_city;
+        g_wx_pick_prov = -1;
+        nv->scroll_y = 0;
+        break;
+    case ACT_WEATHER_PROV_SEL:
+        g_wx_pick_prov = param;
         nv->scroll_y = 0;
         break;
     case ACT_WEATHER_CITY_SET:
-        if (param >= 0 && param < 15) {
-            wx_ctl_async("set", WX_CITIES[param]);
+        if (param < 0) {
+            wx_ctl_async("set", "auto");
             g_wx_pick_city = 0;
+            g_wx_pick_prov = -1;
             g_wx_loaded_at = 0;
             nv->scroll_y = 0;
-            show_toast(nv, param == 0 ? "已切回自动定位..." : "正在切换城市并刷新...", now_ms);
+            show_toast(nv, "已切回出口查询自动定位...", now_ms);
+        } else {
+            int p = (param >> 8) & 0xFF;
+            int c = param & 0xFF;
+            if (p >= 0 && p < 34 && c >= 0 && c < WX_PROVS[p].cnt) {
+                char spec[64];
+                snprintf(spec, sizeof(spec), "%s|%s", WX_PROVS[p].prov, WX_PROVS[p].cities[c]);
+                wx_ctl_async("set", spec);
+                g_wx_pick_city = 0;
+                g_wx_pick_prov = -1;
+                g_wx_loaded_at = 0;
+                nv->scroll_y = 0;
+                show_toast(nv, "正在切换城市并刷新天气...", now_ms);
+            }
         }
         break;
     case ACT_CLASH_REFRESH:
