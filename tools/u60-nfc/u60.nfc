@@ -1,0 +1,117 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+const CONF_FILE = '/etc/u60-nfc-cards.json';
+const NFC_CTL   = '/usr/sbin/u60-nfc-ctl';
+
+function sh_json(cmd) {
+	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!p) return null;
+	let raw = p.read('all');
+	p.close();
+	if (!raw || !length(trim(raw))) return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function read_json(p, fb) {
+	let d = fs.readfile(p);
+	if (!d) return fb;
+	try { return json(d); } catch (e) { return fb; }
+}
+
+function write_json(p, obj) {
+	fs.writefile(p + '.tmp', sprintf('%J\n', obj));
+	fs.rename(p + '.tmp', p);
+}
+
+function shell_quote(s) {
+	return "'" + replace(s ?? '', "'", "'\\''") + "'";
+}
+
+const methods = {
+	status: {
+		call: function() {
+			let st = sh_json(NFC_CTL + ' status') ?? { ok: false };
+			let wifi_qr = trim(fs.readfile('/tmp/u60-wifi-qr.txt') ?? '');
+			let first_line = split(wifi_qr, '\n')[0] ?? '';
+			st.wifi_qr = first_line;
+			return st;
+		}
+	},
+	save: {
+		args: {
+			active: '',
+			vcard_name: '', vcard_org: '', vcard_title: '', vcard_phone: '', vcard_email: '', vcard_url: '', vcard_note: '',
+			url_title: '', url_uri: '',
+			sc_platform: '', sc_name: '', sc_param: '', sc_custom_uri: '',
+			text_title: '', text_content: '',
+			write_now: 1
+		},
+		call: function(req) {
+			let a = req.args ?? {};
+			let cur = read_json(CONF_FILE, {});
+			let cfg = {
+				active: length(trim(a.active ?? '')) ? trim(a.active) : (cur.active ?? 'wifi'),
+				vcard: {
+					name:  a.vcard_name  ?? cur.vcard?.name  ?? '',
+					org:   a.vcard_org   ?? cur.vcard?.org   ?? '',
+					title: a.vcard_title ?? cur.vcard?.title ?? '',
+					phone: a.vcard_phone ?? cur.vcard?.phone ?? '',
+					email: a.vcard_email ?? cur.vcard?.email ?? '',
+					url:   a.vcard_url   ?? cur.vcard?.url   ?? '',
+					note:  a.vcard_note  ?? cur.vcard?.note  ?? ''
+				},
+				url: {
+					title: a.url_title ?? cur.url?.title ?? '个人主页',
+					uri:   a.url_uri   ?? cur.url?.uri   ?? ''
+				},
+				shortcut: {
+					platform:   a.sc_platform   ?? cur.shortcut?.platform   ?? 'ios',
+					name:       a.sc_name       ?? cur.shortcut?.name       ?? '',
+					param:      a.sc_param      ?? cur.shortcut?.param      ?? '',
+					custom_uri: a.sc_custom_uri ?? cur.shortcut?.custom_uri ?? ''
+				},
+				text: {
+					title:   a.text_title   ?? cur.text?.title   ?? '自定义文本',
+					content: a.text_content ?? cur.text?.content ?? ''
+				}
+			};
+			write_json(CONF_FILE, cfg);
+			if (int(a.write_now ?? 1) != 0) {
+				return sh_json(NFC_CTL + ' activate ' + shell_quote(cfg.active)) ?? { ok: false, error: '写入失败' };
+			}
+			return { ok: true, active: cfg.active };
+		}
+	},
+	activate: {
+		args: { mode: '' },
+		call: function(req) {
+			let mode = trim(req.args?.mode ?? 'wifi');
+			return sh_json(NFC_CTL + ' activate ' + shell_quote(mode)) ?? { ok: false, error: '切换失败' };
+		}
+	}
+};
+
+if (ARGV[0] == 'list') {
+	let desc = {};
+	for (let k, v in methods) desc[k] = v.args ?? {};
+	print(sprintf('%J\n', desc));
+	exit(0);
+}
+
+if (ARGV[0] == 'call') {
+	let fn = methods[ARGV[1]];
+	if (!fn) {
+		print('{"ok":false,"error":"unknown method"}\n');
+		exit(1);
+	}
+	let raw = fs.stdin.read('all');
+	let args = {};
+	if (raw && length(trim(raw)) > 0) {
+		try { args = json(raw); } catch (e) {}
+	}
+	print(sprintf('%J\n', fn.call({ args: args }) ?? {}));
+	exit(0);
+}
