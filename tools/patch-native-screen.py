@@ -20,10 +20,10 @@ inc_anchor = "#include <sys/socket.h>"
 assert inc_anchor in s, "missing sys/socket.h anchor"
 s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h\"", 1)
 
-# 1b. Add SUB_NFC, SUB_CLASH, SUB_WEATHER, SUB_STK & SUB_DIALER enum values
+# 1b. Add SUB_NFC, SUB_WEATHER, SUB_STK & SUB_DIALER enum values
 m_sub = re.search(r"(SUB_LATENCY\s*=\s*22,[\s\S]*?)(\n\};)", s)
 assert m_sub, "missing SUB_LATENCY enum block"
-s = s[:m_sub.start(2)] + "\n    SUB_NFC        = 95,\n    SUB_CLASH      = 96,\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
+s = s[:m_sub.start(2)] + "\n    SUB_NFC        = 95,\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
 
 # 2. Add new ACT_* enum values (resilient to new upstream ACT_* items)
 m_act = re.search(r"(ACT_CHPROBE_SELECT_CH,[\s\S]*?)(\n\};)", s)
@@ -55,11 +55,6 @@ s = s[:m_act.start(2)] + """
     ACT_WEATHER_CITY_TOGGLE,
     ACT_WEATHER_PROV_SEL,
     ACT_WEATHER_CITY_SET,
-    ACT_CLASH_REFRESH,
-    ACT_CLASH_TOGGLE,
-    ACT_CLASH_MODE,
-    ACT_CLASH_GROUP,
-    ACT_CLASH_NODE,
     ACT_NFC_MODE,""" + s[m_act.start(2):]
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
@@ -172,7 +167,6 @@ static void voice_dtmf_async(char digit)
 static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th);
 static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
 static int draw_sub_weather(gfx_ctx_t *g, const gfx_theme_t *th);
-static int draw_sub_clash(gfx_ctx_t *g, const gfx_theme_t *th);
 static int draw_sub_nfc(gfx_ctx_t *g, const gfx_theme_t *th);
 
 typedef struct {
@@ -365,96 +359,6 @@ static void wx_load_state(int force)
         }
     }
     fclose(fp);
-}
-
-typedef struct {
-    int  selectable;
-    char name[48];
-    char now[64];
-    int  delay;
-    int  node_cnt;
-    char nodes[24][64];
-} clash_grp_t;
-
-typedef struct {
-    int  running;
-    char mode[16];
-    char port[12];
-    char updated[16];
-    int  grp_cnt;
-    clash_grp_t grps[8];
-} clash_state_t;
-
-static clash_state_t g_clash;
-static time_t        g_clash_loaded_at = 0;
-static int           g_clash_sel_grp = -1;
-
-static void clash_ctl_async(const char *arg1, const char *arg2, const char *arg3)
-{
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (arg3)
-            execl("/usr/sbin/u60-clash-ctl", "u60-clash-ctl", arg1, arg2, arg3, (char *)NULL);
-        else if (arg2)
-            execl("/usr/sbin/u60-clash-ctl", "u60-clash-ctl", arg1, arg2, (char *)NULL);
-        else
-            execl("/usr/sbin/u60-clash-ctl", "u60-clash-ctl", arg1, (char *)NULL);
-        _exit(127);
-    }
-}
-
-static void clash_load_state(int force)
-{
-    time_t now = time(NULL);
-    if (!force && g_clash_loaded_at && (now - g_clash_loaded_at) < 2) return;
-    g_clash_loaded_at = now;
-    memset(&g_clash, 0, sizeof(g_clash));
-    FILE *fp = fopen("/tmp/u60-clash.state", "r");
-    if (!fp) return;
-    char line[2048];
-    while (fgets(line, sizeof(line), fp)) {
-        size_t l = strlen(line);
-        while (l > 0 && (line[l - 1] == '\\n' || line[l - 1] == '\\r')) line[--l] = '\\0';
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\\0';
-        const char *k = line, *v = eq + 1;
-        if (!strcmp(k, "running"))      g_clash.running = atoi(v);
-        else if (!strcmp(k, "mode"))    snprintf(g_clash.mode, sizeof(g_clash.mode), "%s", v);
-        else if (!strcmp(k, "port"))    snprintf(g_clash.port, sizeof(g_clash.port), "%s", v);
-        else if (!strcmp(k, "updated")) snprintf(g_clash.updated, sizeof(g_clash.updated), "%s", v);
-        else if (k[0] == 'g' && k[1] >= '0' && k[1] <= '7' && k[2] == '\\0') {
-            int idx = k[1] - '0';
-            char copy[2048];
-            snprintf(copy, sizeof(copy), "%s", v);
-            char *p = copy;
-            char *f[5] = {0};
-            for (int fi = 0; fi < 5 && p; fi++) {
-                f[fi] = p;
-                char *bar = strchr(p, '|');
-                if (bar) { *bar = '\\0'; p = bar + 1; } else { p = NULL; }
-            }
-            clash_grp_t *gr = &g_clash.grps[idx];
-            gr->selectable = (f[0] && !strcmp(f[0], "sel"));
-            if (f[1]) snprintf(gr->name, sizeof(gr->name), "%s", f[1]);
-            if (f[2]) snprintf(gr->now,  sizeof(gr->now),  "%s", f[2]);
-            if (f[3]) gr->delay = atoi(f[3]);
-            gr->node_cnt = 0;
-            if (f[4] && f[4][0]) {
-                char *np = f[4];
-                while (np && *np && gr->node_cnt < 24) {
-                    char *tab = strchr(np, '\\t');
-                    if (tab) *tab = '\\0';
-                    snprintf(gr->nodes[gr->node_cnt], sizeof(gr->nodes[0]), "%s", np);
-                    gr->node_cnt++;
-                    np = tab ? (tab + 1) : NULL;
-                }
-            }
-            if (idx + 1 > g_clash.grp_cnt) g_clash.grp_cnt = idx + 1;
-        }
-    }
-    fclose(fp);
-    if (g_clash_sel_grp >= g_clash.grp_cnt) g_clash_sel_grp = -1;
 }
 
 static int g_stk_fd = -1;
@@ -928,119 +832,6 @@ static int draw_sub_weather(gfx_ctx_t *g, const gfx_theme_t *th)
     return y;
 }
 
-static int draw_sub_clash(gfx_ctx_t *g, const gfx_theme_t *th)
-{
-    clash_load_state(0);
-    int y = 70;
-
-    /* Status & Control Header */
-    gfx_glass_card(g, 10, y, 300, 56, 14, g_clash.running);
-    gfx_round_rect(g, 20, y + 12, 32, 32, 8,
-                   g_clash.running ? RGB(16, 185, 129) : RGB(100, 116, 139), 225, RGB(255, 255, 255), 40);
-    gfx_text_vcenter(g, FONT_UI, 12, 36, y + 28, "OC", RGB(255, 255, 255), 255, ALIGN_CENTER);
-    gfx_text_vcenter(g, FONT_UI, 14, 60, y + 20,
-                     g_clash.running ? "OpenClash 运行中" : "OpenClash 未运行",
-                     th->txt_main, 255, ALIGN_LEFT);
-    {
-        char csub[48];
-        snprintf(csub, sizeof(csub), "端口 %s · 更新 %s",
-                 g_clash.port[0] ? g_clash.port : "9090",
-                 g_clash.updated[0] ? g_clash.updated : "--:--");
-        gfx_text_vcenter(g, FONT_UI, 11, 60, y + 39, csub, th->txt_muted, 230, ALIGN_LEFT);
-    }
-    gfx_round_rect(g, 198, y + 14, 48, 28, 12, RGB(30, 41, 59), 230, th->txt_sub, 95);
-    gfx_text_vcenter(g, FONT_UI, 11, 222, y + 28, "刷新", th->txt_main, 255, ALIGN_CENTER);
-    gfx_hit_add(g, 196, y + 12, 52, 32, ACT_CLASH_REFRESH, 0);
-
-    gfx_round_rect(g, 250, y + 14, 52, 28, 12,
-                   g_clash.running ? RGB(220, 38, 38) : RGB(16, 185, 129), 235, RGB(255, 255, 255), 45);
-    gfx_text_vcenter(g, FONT_UI, 11, 276, y + 28, g_clash.running ? "停止" : "启动",
-                     RGB(255, 255, 255), 255, ALIGN_CENTER);
-    gfx_hit_add(g, 248, y + 12, 56, 32, ACT_CLASH_TOGGLE, 0);
-    y += 64;
-
-    /* 3-Way Mode Switcher: 直连 | 代理(规则) | 全局 */
-    static const char *MLAB[3] = { "直连", "代理 (规则)", "全局" };
-    static const char *MKEY[3] = { "direct", "rule", "global" };
-    for (int i = 0; i < 3; i++) {
-        int bx = 10 + i * 102;
-        int act = (g_clash.mode[0] && !strcmp(g_clash.mode, MKEY[i]));
-        gfx_round_rect(g, bx, y, 96, 40, 12,
-                       act ? th->accent : RGB(30, 41, 59),
-                       act ? 240 : 215, act ? th->accent : th->txt_sub, act ? 255 : 85);
-        gfx_text_vcenter(g, FONT_UI, 13, bx + 48, y + 20, MLAB[i],
-                         act ? RGB(255, 255, 255) : th->txt_main, 255, ALIGN_CENTER);
-        gfx_hit_add(g, bx, y, 96, 40, ACT_CLASH_MODE, i);
-    }
-    y += 48;
-
-    if (!g_clash.running) {
-        gfx_glass_card(g, 10, y, 300, 68, 14, 0);
-        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 26, "OpenClash 当前未运行", th->txt_sub, 240, ALIGN_CENTER);
-        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 48, "点击右上角「启动」或在 LuCI 配置订阅后刷新", th->txt_muted, 225, ALIGN_CENTER);
-        return y + 78;
-    }
-
-    if (g_clash_sel_grp >= 0 && g_clash_sel_grp < g_clash.grp_cnt) {
-        /* Node Selection View for Selected Group */
-        const clash_grp_t *gr = &g_clash.grps[g_clash_sel_grp];
-        gfx_glass_card(g, 10, y, 300, 42, 12, 0);
-        gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "‹ 返回策略组", RGB(125, 211, 252), 255, ALIGN_LEFT);
-        {
-            char gfit[48];
-            utf8_fit_px(gfit, sizeof(gfit), gr->name, FONT_UI, 13, 175);
-            gfx_text_vcenter(g, FONT_UI, 13, 298, y + 21, gfit, th->txt_main, 255, ALIGN_RIGHT);
-        }
-        gfx_hit_add(g, 10, y, 300, 42, ACT_CLASH_GROUP, -1);
-        y += 50;
-
-        for (int n = 0; n < gr->node_cnt; n++) {
-            int is_cur = (gr->now[0] && strncmp(gr->nodes[n], gr->now, strlen(gr->now)) == 0);
-            gfx_glass_card(g, 10, y, 300, 44, 12, is_cur);
-            char nfit[64];
-            utf8_fit_px(nfit, sizeof(nfit), gr->nodes[n], FONT_UI, 13, 252);
-            gfx_text_vcenter(g, FONT_UI, 13, 22, y + 22, nfit,
-                             is_cur ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_LEFT);
-            if (is_cur)
-                gfx_text_vcenter(g, FONT_UI, 14, 294, y + 22, "✓", RGB(110, 231, 183), 255, ALIGN_RIGHT);
-            gfx_hit_add(g, 10, y, 300, 44, ACT_CLASH_NODE, n);
-            y += 50;
-        }
-        return y + 8;
-    }
-
-    /* Strategy Group List View */
-    if (g_clash.grp_cnt == 0) {
-        gfx_glass_card(g, 10, y, 300, 56, 14, 0);
-        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 28, "暂无策略组信息，点击「刷新」重试", th->txt_muted, 235, ALIGN_CENTER);
-        return y + 66;
-    }
-
-    for (int i = 0; i < g_clash.grp_cnt; i++) {
-        const clash_grp_t *gr = &g_clash.grps[i];
-        gfx_glass_card(g, 10, y, 300, 58, 14, i == 0);
-        char gfit[48], nfit[64];
-        utf8_fit_px(gfit, sizeof(gfit), gr->name, FONT_UI, 14, 196);
-        gfx_text_vcenter(g, FONT_UI, 14, 22, y + 20, gfit, th->txt_main, 255, ALIGN_LEFT);
-        if (gr->delay > 0) {
-            char dstr[20];
-            snprintf(dstr, sizeof(dstr), "%dms", gr->delay);
-            gfx_text_vcenter(g, FONT_UI, 11, 282, y + 20, dstr,
-                             gr->delay < 200 ? RGB(110, 231, 183) : RGB(251, 191, 36), 245, ALIGN_RIGHT);
-        }
-        utf8_fit_px(nfit, sizeof(nfit), gr->now[0] ? gr->now : "-", FONT_UI, 12, 248);
-        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 41, nfit, RGB(125, 211, 252), 240, ALIGN_LEFT);
-        if (gr->selectable) {
-            gfx_chevron_right(g, 293.0f, (float)(y + 29), 3.8f, th->txt_sub, 230);
-            gfx_hit_add(g, 10, y, 300, 58, ACT_CLASH_GROUP, i);
-        } else {
-            gfx_text_vcenter(g, FONT_UI, 10, 296, y + 41, "自动", th->txt_muted, 215, ALIGN_RIGHT);
-        }
-        y += 64;
-    }
-    return y + 8;
-}
-
 static int draw_sub_nfc(gfx_ctx_t *g, const gfx_theme_t *th)
 {
     nfc_load_state(0);
@@ -1498,39 +1289,6 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
             }
         }
         break;
-    case ACT_CLASH_REFRESH:
-        clash_ctl_async("status", NULL, NULL);
-        g_clash_loaded_at = 0;
-        show_toast(nv, "正在刷新 OpenClash 状态...", now_ms);
-        break;
-    case ACT_CLASH_TOGGLE:
-        clash_ctl_async("toggle", NULL, NULL);
-        g_clash_loaded_at = 0;
-        show_toast(nv, g_clash.running ? "正在停止 OpenClash..." : "正在启动 OpenClash...", now_ms);
-        break;
-    case ACT_CLASH_MODE: {
-        static const char *MKEY[3] = { "direct", "rule", "global" };
-        static const char *MLBL[3] = { "已切换为直连模式", "已切换为规则代理", "已切换为全局代理" };
-        if (param >= 0 && param < 3) {
-            clash_ctl_async("mode", MKEY[param], NULL);
-            g_clash_loaded_at = 0;
-            show_toast(nv, MLBL[param], now_ms);
-        }
-        break;
-    }
-    case ACT_CLASH_GROUP:
-        g_clash_sel_grp = param;
-        nv->scroll_y = 0;
-        break;
-    case ACT_CLASH_NODE:
-        if (g_clash_sel_grp >= 0 && g_clash_sel_grp < g_clash.grp_cnt &&
-            param >= 0 && param < g_clash.grps[g_clash_sel_grp].node_cnt) {
-            clash_ctl_async("select", g_clash.grps[g_clash_sel_grp].name,
-                            g_clash.grps[g_clash_sel_grp].nodes[param]);
-            g_clash_loaded_at = 0;
-            show_toast(nv, "正在切换代理节点...", now_ms);
-        }
-        break;
     case ACT_NFC_MODE: {
         static const char *NKEY[6] = { "wifi", "vcard", "url", "shortcut", "text", "off" };
         static const char *NMSG[6] = { "已切换为一碰连 Wi-Fi", "已切换为电子名片", "已切换为个人主页链接", "已切换为快捷指令触发器", "已切换为自定义文本", "已关闭 NFC 射频" };
@@ -1646,11 +1404,11 @@ s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
 
 title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
 assert title_anchor in s, "missing SUB_BARK title anchor"
-s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_NFC:       title = "NFC 智能卡片"; break;\n    case SUB_CLASH:     title = "OpenClash 代理"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
+s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_NFC:       title = "NFC 智能卡片"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
 
 disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;"
 assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
-s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_NFC:        end_y = draw_sub_nfc(g, th); break;\n    case SUB_CLASH:      end_y = draw_sub_clash(g, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_NFC:        end_y = draw_sub_nfc(g, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
 
 # 6c2. Add Cards 5/6/7 in draw_sub_tools(): SIM 卡应用 (STK), 天气预报, OpenClash 代理
 tools_end_anchor = """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN_SUB, SUB_VOICE_LOG);
@@ -1687,56 +1445,29 @@ s = s.replace(tools_end_anchor, """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN
     gfx_chevron_right(g, 293.0f, 589.0f, 3.6f, th->txt_muted, 210);
     gfx_hit_add(g, 10, 552, 300, 74, ACT_OPEN_SUB, SUB_WEATHER);
 
-    /* Card 7: OpenClash Proxy Control Card (y=634, h=74) */
-    clash_load_state(0);
-    gfx_glass_card(g, 10, 634, 300, 74, 16, g_clash.running);
-    gfx_round_rect(g, 22, 655, 32, 32, 8,
-                   g_clash.running ? RGB(16, 185, 129) : RGB(100, 116, 139), 225, RGB(255, 255, 255), 40);
-    gfx_text_vcenter(g, FONT_UI, 12, 38, 671, "OC", RGB(255, 255, 255), 255, ALIGN_CENTER);
-    gfx_text_vcenter(g, FONT_UI, 14, 64, 662, "OpenClash 代理", th->txt_main, 255, ALIGN_LEFT);
-    {
-        char csub[80], cfit[80];
-        if (g_clash.running) {
-            const char *mtxt = !strcmp(g_clash.mode, "direct") ? "直连" :
-                               (!strcmp(g_clash.mode, "global") ? "全局" : "规则");
-            if (g_clash.grp_cnt > 0 && g_clash.grps[0].now[0])
-                snprintf(csub, sizeof(csub), "%s · %s", mtxt, g_clash.grps[0].now);
-            else
-                snprintf(csub, sizeof(csub), "%s模式 · 点击切换节点", mtxt);
-        } else {
-            snprintf(csub, sizeof(csub), "未运行 · 点击管理模式与节点");
-        }
-        utf8_fit_px(cfit, sizeof(cfit), csub, FONT_UI, 12, 220);
-        gfx_text_vcenter(g, FONT_UI, 12, 64, 684, cfit,
-                         g_clash.running ? RGB(110, 231, 183) : th->txt_sub, 240, ALIGN_LEFT);
-    }
-    gfx_chevron_right(g, 293.0f, 671.0f, 3.6f, th->txt_muted, 210);
-    gfx_hit_add(g, 10, 634, 300, 74, ACT_OPEN_SUB, SUB_CLASH);
-
-    /* Card 8: Custom NDEF NFC Smart Card Switcher (y=716, h=74) */
+    /* Card 7: Custom NDEF NFC Smart Card Switcher (y=634, h=74) */
     nfc_load_state(0);
     {
         int nfc_on = (strcmp(g_nfc.active, "off") != 0);
-        gfx_glass_card(g, 10, 716, 300, 74, 16, nfc_on);
-        gfx_round_rect(g, 22, 737, 32, 32, 8,
+        gfx_glass_card(g, 10, 634, 300, 74, 16, nfc_on);
+        gfx_round_rect(g, 22, 655, 32, 32, 8,
                        nfc_on ? RGB(139, 92, 246) : RGB(100, 116, 139), 225, RGB(255, 255, 255), 40);
-        gfx_text_vcenter(g, FONT_UI, 10, 38, 753, "NFC", RGB(255, 255, 255), 255, ALIGN_CENTER);
-        gfx_text_vcenter(g, FONT_UI, 14, 64, 744, "NFC 智能卡片", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 10, 38, 671, "NFC", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 14, 64, 662, "NFC 智能卡片", th->txt_main, 255, ALIGN_LEFT);
         char nsub[80], nfit[80];
         snprintf(nsub, sizeof(nsub), "%s · 点击一键切换 ›", g_nfc.title[0] ? g_nfc.title : "一碰连 Wi-Fi");
         utf8_fit_px(nfit, sizeof(nfit), nsub, FONT_UI, 12, 220);
-        gfx_text_vcenter(g, FONT_UI, 12, 64, 766, nfit, nfc_on ? RGB(196, 181, 253) : th->txt_sub, 240, ALIGN_LEFT);
-        gfx_chevron_right(g, 293.0f, 753.0f, 3.6f, th->txt_muted, 210);
-        gfx_hit_add(g, 10, 716, 300, 74, ACT_OPEN_SUB, SUB_NFC);
+        gfx_text_vcenter(g, FONT_UI, 12, 64, 684, nfit, nfc_on ? RGB(196, 181, 253) : th->txt_sub, 240, ALIGN_LEFT);
+        gfx_chevron_right(g, 293.0f, 671.0f, 3.6f, th->txt_muted, 210);
+        gfx_hit_add(g, 10, 634, 300, 74, ACT_OPEN_SUB, SUB_NFC);
     }
-    return 798;""", 1)
+    return 716;""", 1)
 
-# 6c3. Auto-refresh Clash/Weather/NFC when opening their subpages
+# 6c3. Auto-refresh Weather/NFC when opening their subpages
 open_sub_anchor = "        if (param == SUB_SMS || param == SUB_TOOLS) state_request_sms_refresh();"
 assert open_sub_anchor in s, "missing ACT_OPEN_SUB anchor"
 s = s.replace(open_sub_anchor, open_sub_anchor + """
         if (param == SUB_NFC) { nfc_ctl_async("status", NULL); }
-        if (param == SUB_CLASH) { g_clash_sel_grp = -1; clash_ctl_async("status", NULL, NULL); }
         if (param == SUB_WEATHER) { g_wx_pick_city = 0; if (!g_wx.ok) wx_ctl_async("refresh", NULL); }""", 1)
 
 # 6d. Enhance draw_call_modal: add In-Call DTMF keypad + green Answer button + USB headset status
