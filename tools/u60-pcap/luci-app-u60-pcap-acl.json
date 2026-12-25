@@ -1,0 +1,15 @@
+{
+	"luci-app-u60-pcap": {
+		"description": "Grant access to U60 Pro tcpdump-full packet capture",
+		"read": {
+			"ubus": {
+				"u60.pcap": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"u60.pcap": [ "start", "stop", "delete", "delete_all" ]
+			}
+		}
+	}
+}
