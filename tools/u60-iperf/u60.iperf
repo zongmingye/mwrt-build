@@ -156,7 +156,7 @@ const methods = {
 			let mode = '' + (args.mode ?? 'both');
 			if (index(['both', 'download', 'upload', 'bidir'], mode) < 0) mode = 'both';
 			if (port < 1 || port > 65535) port = 5201;
-			if (duration < 2 || duration > 60) duration = 8;
+			if (duration != 0 && (duration < 2 || duration > 86400)) duration = 8;
 			if (parallel < 1 || parallel > 16) parallel = 4;
 
 			kill_tree(CLI_PID, 'iperf3 -c');
@@ -169,9 +169,25 @@ const methods = {
 	client_stop: {
 		args: {},
 		call: function() {
-			kill_tree(CLI_PID, 'iperf3 -c');
 			let live = read_json(LIVE_FILE, {});
+			kill_tree(CLI_PID, 'iperf3 -c');
 			if (live.mode == 'client') {
+				if (live.active && (live.elapsed_s ?? 0) >= 2 && ((live.down_avg ?? 0) > 0 || (live.up_avg ?? 0) > 0)) {
+					let hist = read_json(HIST_FILE, []);
+					if (type(hist) != 'array') hist = [];
+					unshift(hist, {
+						time: sh_out('date "+%m-%d %H:%M:%S"'),
+						mode: live.continuous ? '持续打流(手动停)' : '客户端(手动停)',
+						direction: live.direction ?? 'bidir',
+						peer_ip: live.peer_ip ?? '',
+						down_mbps: live.down_avg ?? live.down_mbps ?? 0,
+						up_mbps: live.up_avg ?? live.up_mbps ?? 0,
+						retrans: live.retrans ?? 0,
+						duration_s: live.elapsed_s ?? 0
+					});
+					if (length(hist) > 15) hist = slice(hist, 0, 15);
+					fs.writefile(HIST_FILE, sprintf('%J', hist));
+				}
 				live.active = false;
 				live.phase = 'stopped';
 				fs.writefile(LIVE_FILE, sprintf('%J', live));
