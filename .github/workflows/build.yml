@@ -91,19 +91,40 @@ jobs:
           "$CC" -O2 -Wall -Wextra -pthread "$REPO_ROOT/../self/tools/u60-usb-headset.c" -o "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-usb-headset"
           "$STRIP" "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-usb-headset"
           chmod 0755 "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-usb-headset"
-          "$CC" -O2 -Wall -Wextra "$REPO_ROOT/../self/tools/u60-nfc-writer.c" -o "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-nfc-writer"
-          "$STRIP" "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-nfc-writer"
-          chmod 0755 "$REPO_ROOT/rootfs-overlay/usr/sbin/u60-nfc-writer"
           ''' + anchor2
           assert anchor2 in s, 'package-mwrt-installer.py anchor not found in build-from-source.sh'
           s = s.replace(anchor2, inject2, 1)
           open(p, 'w').write(s)
           PY
 
-          # 1b. Patch native-screen/src/ui_main.c (SIM Quick Confirm + STK Menu + SMS popup/batch delete + Dialpad/DTMF)
+          # 1b. Patch native-screen/src/ui_main.c (SIM Quick Confirm + STK Menu + SMS popup/batch delete + Dialpad/DTMF + Weather)
           #     and src/u60-voiced.c (local 16kHz PCM socket for USB UAC wired headset / driverless USB BT adapter)
+          #     and rootfs-overlay/sbin/poweroff (PID-namespace safe sysrq 'o' hardware poweroff so Power Off never reboots!)
           python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
+          python3 - <<'PYPOFF'
+          from pathlib import Path
+          for p in [Path('rootfs-overlay/sbin/poweroff'), Path('scripts/rootfs-overlay/sbin/poweroff')]:
+              if p.is_file():
+                  s = p.read_text('utf-8')
+                  if 'sysrq-trigger' not in s and 'exec /bin/busybox poweroff -f "$@"' in s:
+                      inject = (
+                          'sysw /sys/class/power_supply/usb/otg_powerbank 0\n'
+                          'killall -TERM u60-screen-ui 2>/dev/null || :\n'
+                          'sync\n'
+                          'if [ -w /proc/sysrq-trigger ]; then\n'
+                          '\t{ printf "s" > /proc/sysrq-trigger; } 2>/dev/null || :\n'
+                          '\tsleep 0.2 2>/dev/null || sleep 1\n'
+                          '\t{ printf "u" > /proc/sysrq-trigger; } 2>/dev/null || :\n'
+                          '\tsleep 0.2 2>/dev/null || sleep 1\n'
+                          '\t{ printf "o" > /proc/sysrq-trigger; } 2>/dev/null || :\n'
+                          '\tsleep 2\n'
+                          'fi\n'
+                          'exec /bin/busybox poweroff -f "$@"'
+                      )
+                      p.write_text(s.replace('exec /bin/busybox poweroff -f "$@"', inject, 1), 'utf-8')
+                      print('Patched', p)
+          PYPOFF
 
           # 1c. Add u60-stk-cat & u60-usb-headset procd init scripts
           mkdir -p rootfs-overlay/etc/init.d rootfs-overlay/etc/rc.d
@@ -170,21 +191,14 @@ jobs:
 
           cp ../self/tools/u60-weather-ctl rootfs-overlay/usr/sbin/u60-weather-ctl
           cp ../self/tools/u60-net-opt rootfs-overlay/usr/sbin/u60-net-opt
-          cp ../self/tools/u60-nfc-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl
-          cp ../self/tools/u60-nfc/u60.nfc rootfs-overlay/usr/libexec/rpcd/u60.nfc
-          cp ../self/tools/u60-nfc/luci-app-u60-nfc.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json
-          cp ../self/tools/u60-nfc/luci-app-u60-nfc-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json
-          cp ../self/tools/u60-nfc/nfc.js rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
-          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-net-opt rootfs-overlay/usr/sbin/u60-nfc-ctl rootfs-overlay/usr/libexec/rpcd/u60.nfc
-          chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json \
-                     rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json \
-                     rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
+          cp ../self/tools/u60-self-test.sh rootfs-overlay/usr/sbin/u60-self-test
+          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-net-opt rootfs-overlay/usr/sbin/u60-self-test
           cat > rootfs-overlay/etc/init.d/u60-net-opt <<'NETOPT'
           #!/bin/sh /etc/rc.common
           START=95
           STOP=10
           start() {
-              (sleep 3; /usr/sbin/u60-net-opt) >/dev/null 2>&1 &
+              (sleep 3; /usr/sbin/u60-net-opt; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true) >/dev/null 2>&1 &
           }
           NETOPT
           chmod 0755 rootfs-overlay/etc/init.d/u60-net-opt
@@ -286,7 +300,7 @@ jobs:
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
           # Verify all custom features are present & zero Bluetooth/OpenClash/WireGuard bloat leaked
-          for sym in SUB_NFC SUB_WEATHER SUB_STK SUB_DIALER ACT_NFC_MODE ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+          for sym in SUB_WEATHER SUB_STK SUB_DIALER ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
           done
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
@@ -326,16 +340,13 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' || { echo "missing pcap.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-weather-ctl$' || { echo "missing u60-weather-ctl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-net-opt$' || { echo "missing u60-net-opt in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-self-test$' || { echo "missing u60-self-test in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/S95u60-net-opt$' || { echo "missing S95u60-net-opt in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-net-opt$' || { echo "missing K10u60-net-opt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-writer$' || { echo "missing u60-nfc-writer in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-ctl$' || { echo "missing u60-nfc-ctl in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.nfc$' || { echo "missing u60.nfc in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/nfc.js$' || { echo "missing nfc.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/S94u60-weather$' || { echo "missing S94u60-weather in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-weather$' || { echo "missing K10u60-weather in installer"; exit 1; }
-          if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd|openclash|mihomo|u60-clash-ctl|wireguard'; then echo "unexpected BT/OpenClash/Mihomo/WireGuard files in installer"; exit 1; fi
-          echo "[OK] Verified lean, stable U60 Pro firmware (tcpdump-full, u60-ims-tap, STK, USB audio, iperf3, weather, NFC; zero BT/OpenClash/Mihomo/WireGuard)!"
+          if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd|openclash|mihomo|u60-clash-ctl|wireguard|u60-nfc-writer|u60-nfc-ctl|u60/nfc\.js'; then echo "unexpected BT/OpenClash/Mihomo/WireGuard/NFC files in installer"; exit 1; fi
+          echo "[OK] Verified lean, stable U60 Pro firmware (tcpdump-full, u60-ims-tap, STK, USB audio, iperf3, weather, u60-net-opt, u60-self-test; zero BT/OpenClash/Mihomo/WireGuard/NFC)!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
           cd src
