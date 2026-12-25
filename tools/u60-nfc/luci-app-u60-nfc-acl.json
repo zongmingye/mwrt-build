@@ -1,0 +1,15 @@
+{
+	"luci-app-u60-nfc": {
+		"description": "Grant access to U60 Pro Custom NDEF NFC Cards",
+		"read": {
+			"ubus": {
+				"u60.nfc": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"u60.nfc": [ "save", "activate" ]
+			}
+		}
+	}
+}
