@@ -169,15 +169,27 @@ jobs:
                      rootfs-overlay/www/luci-static/resources/view/u60/pcap.js
 
           cp ../self/tools/u60-weather-ctl rootfs-overlay/usr/sbin/u60-weather-ctl
+          cp ../self/tools/u60-net-opt rootfs-overlay/usr/sbin/u60-net-opt
           cp ../self/tools/u60-nfc-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl
           cp ../self/tools/u60-nfc/u60.nfc rootfs-overlay/usr/libexec/rpcd/u60.nfc
           cp ../self/tools/u60-nfc/luci-app-u60-nfc.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json
           cp ../self/tools/u60-nfc/luci-app-u60-nfc-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json
           cp ../self/tools/u60-nfc/nfc.js rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
-          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-nfc-ctl rootfs-overlay/usr/libexec/rpcd/u60.nfc
+          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-net-opt rootfs-overlay/usr/sbin/u60-nfc-ctl rootfs-overlay/usr/libexec/rpcd/u60.nfc
           chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-nfc.json \
                      rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-nfc.json \
                      rootfs-overlay/www/luci-static/resources/view/u60/nfc.js
+          cat > rootfs-overlay/etc/init.d/u60-net-opt <<'NETOPT'
+          #!/bin/sh /etc/rc.common
+          START=95
+          STOP=10
+          start() {
+              (sleep 3; /usr/sbin/u60-net-opt) >/dev/null 2>&1 &
+          }
+          NETOPT
+          chmod 0755 rootfs-overlay/etc/init.d/u60-net-opt
+          ln -snf ../init.d/u60-net-opt rootfs-overlay/etc/rc.d/S95u60-net-opt
+          ln -snf ../init.d/u60-net-opt rootfs-overlay/etc/rc.d/K10u60-net-opt
           cat > rootfs-overlay/etc/init.d/u60-weather <<'WXINIT'
           #!/bin/sh /etc/rc.common
           START=94
@@ -313,6 +325,9 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/www/cgi-bin/u60-pcap-dl$' || { echo "missing u60-pcap-dl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' || { echo "missing pcap.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-weather-ctl$' || { echo "missing u60-weather-ctl in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-net-opt$' || { echo "missing u60-net-opt in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S95u60-net-opt$' || { echo "missing S95u60-net-opt in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-net-opt$' || { echo "missing K10u60-net-opt in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-writer$' || { echo "missing u60-nfc-writer in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-nfc-ctl$' || { echo "missing u60-nfc-ctl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.nfc$' || { echo "missing u60.nfc in installer"; exit 1; }
