@@ -20,10 +20,10 @@ inc_anchor = "#include <sys/socket.h>"
 assert inc_anchor in s, "missing sys/socket.h anchor"
 s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h\"", 1)
 
-# 1b. Add SUB_BT & SUB_DIALER enum values (resilient to new upstream SUB_* items)
+# 1b. Add SUB_DIALER enum value (resilient to new upstream SUB_* items)
 m_sub = re.search(r"(SUB_LATENCY\s*=\s*22,[\s\S]*?)(\n\};)", s)
 assert m_sub, "missing SUB_LATENCY enum block"
-s = s[:m_sub.start(2)] + "\n    SUB_BT         = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
+s = s[:m_sub.start(2)] + "\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
 
 # 2. Add new ACT_* enum values (resilient to new upstream ACT_* items)
 m_act = re.search(r"(ACT_CHPROBE_SELECT_CH,[\s\S]*?)(\n\};)", s)
@@ -48,13 +48,7 @@ s = s[:m_act.start(2)] + """
     ACT_DIAL_CLR,
     ACT_DIAL_CALL,
     ACT_VOICE_DTMF_TOGGLE,
-    ACT_VOICE_DTMF_KEY,
-    ACT_BT_POWER,
-    ACT_BT_SCAN,
-    ACT_BT_PAIR,
-    ACT_BT_CONNECT,
-    ACT_BT_DISCONNECT,
-    ACT_BT_REMOVE,""" + s[m_act.start(2):]
+    ACT_VOICE_DTMF_KEY,""" + s[m_act.start(2):]
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
 nav_anchor = "    char     toast[96];\n    uint32_t toast_until;\n} ui_nav_t;"
@@ -88,12 +82,9 @@ static int usb_headset_connected(char *name_out, size_t cap)
     FILE *f = fopen("/tmp/u60-usb-headset.status", "r");
     if (!f) return 0;
     char line[128];
-    int mode = 0; /* 0=none, 1=usb, 2=bt */
     int conn = 0;
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, "connected=1", 11)) conn = 1;
-        else if (!strncmp(line, "mode=usb", 8)) mode = 1;
-        else if (!strncmp(line, "mode=bt", 7))  mode = 2;
         else if (name_out && cap && !strncmp(line, "name=", 5)) {
             snprintf(name_out, cap, "%s", line + 5);
             size_t l = strlen(name_out);
@@ -101,80 +92,8 @@ static int usb_headset_connected(char *name_out, size_t cap)
         }
     }
     fclose(f);
-    if (!conn) return 0;
-    return mode ? mode : 1;
+    return conn;
 }
-
-typedef struct {
-    char mac[20];
-    char name[48];
-    int  paired;
-    int  connected;
-} bt_dev_item_t;
-
-static int           g_bt_has_hci = 0;
-static int           g_bt_powered = 0;
-static int           g_bt_scanning = 0;
-static int           g_bt_dev_cnt = 0;
-static char          g_bt_conn_name[48] = "";
-static bt_dev_item_t g_bt_devs[10];
-
-static void bt_load_state(void)
-{
-    FILE *f = fopen("/tmp/u60-bt-state.json", "r");
-    if (!f) { g_bt_has_hci = 0; g_bt_powered = 0; g_bt_dev_cnt = 0; return; }
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\\0';
-
-    char btmp[16] = "";
-    g_bt_has_hci  = (json_get(buf, "ok", btmp, sizeof(btmp)) && strcmp(btmp, "true") == 0);
-    g_bt_powered  = (json_get(buf, "powered", btmp, sizeof(btmp)) && strcmp(btmp, "true") == 0);
-    g_bt_scanning = (json_get(buf, "scanning", btmp, sizeof(btmp)) && strcmp(btmp, "true") == 0);
-    if (!json_get(buf, "connected_name", g_bt_conn_name, sizeof(g_bt_conn_name)))
-        g_bt_conn_name[0] = '\\0';
-
-    g_bt_dev_cnt = 0;
-    const char *arr = strstr(buf, "\\"devices\\":[");
-    if (!arr) return;
-    const char *q = arr + 11;
-    while (*q && *q != ']' && g_bt_dev_cnt < 10) {
-        const char *obj = strchr(q, '{');
-        if (!obj) break;
-        const char *end = strchr(obj, '}');
-        if (!end) break;
-        char seg[256];
-        size_t slen = (size_t)(end - obj + 1);
-        if (slen >= sizeof(seg)) slen = sizeof(seg) - 1;
-        memcpy(seg, obj, slen);
-        seg[slen] = '\\0';
-        bt_dev_item_t *it = &g_bt_devs[g_bt_dev_cnt];
-        memset(it, 0, sizeof(*it));
-        if (json_get(seg, "mac", it->mac, sizeof(it->mac)) && strlen(it->mac) == 17) {
-            if (!json_get(seg, "name", it->name, sizeof(it->name)) || !it->name[0])
-                snprintf(it->name, sizeof(it->name), "%s", it->mac);
-            it->paired    = (json_get(seg, "paired", btmp, sizeof(btmp)) && strcmp(btmp, "true") == 0);
-            it->connected = (json_get(seg, "connected", btmp, sizeof(btmp)) && strcmp(btmp, "true") == 0);
-            g_bt_dev_cnt++;
-        }
-        q = end + 1;
-    }
-}
-
-static void bt_ctl_async(const char *arg1, const char *arg2)
-{
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (arg2 && arg2[0])
-            execl("/usr/sbin/u60-bt-ctl", "u60-bt-ctl", arg1, arg2, (char *)NULL);
-        else
-            execl("/usr/sbin/u60-bt-ctl", "u60-bt-ctl", arg1, (char *)NULL);
-        _exit(127);
-    }
-}
-
-static int draw_sub_bt(gfx_ctx_t *g, const gfx_theme_t *th);
 
 static void voice_dial_async(const char *num)
 {
@@ -556,19 +475,17 @@ static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     int hs_ok = usb_headset_connected(hs_name, sizeof(hs_name));
     int y = 66;
 
-    /* Headset & IMS status strip (Auto-select: Type-C USB > Bluetooth) */
-    gfx_col_t hs_bg = (hs_ok == 1) ? RGB(16, 185, 129) : ((hs_ok == 2) ? RGB(14, 165, 233) : RGB(51, 65, 85));
-    gfx_round_rect(g, 14, y, 292, 26, 13, hs_bg, hs_ok ? 55 : 160, hs_ok ? hs_bg : th->txt_sub, hs_ok ? 185 : 80);
+    /* Headset & IMS status strip */
+    gfx_round_rect(g, 14, y, 292, 26, 13,
+                   hs_ok ? RGB(16, 185, 129) : RGB(51, 65, 85), hs_ok ? 55 : 160,
+                   hs_ok ? RGB(16, 185, 129) : th->txt_sub, hs_ok ? 180 : 80);
     char sbuf[96];
-    if (hs_ok == 1)
+    if (hs_ok)
         snprintf(sbuf, sizeof(sbuf), "USB 耳麦已连接%s", s->voice_ims ? " · VoNR/VoLTE 就绪" : "");
-    else if (hs_ok == 2)
-        snprintf(sbuf, sizeof(sbuf), "蓝牙耳麦: %.20s", hs_name[0] ? hs_name : "已连接");
     else
-        snprintf(sbuf, sizeof(sbuf), "未连接耳麦 · 可插 Type-C 或配对蓝牙");
+        snprintf(sbuf, sizeof(sbuf), "未检测到 Type-C 耳麦%s", s->voice_ims ? " · VoNR 就绪" : "");
     gfx_text_vcenter(g, FONT_UI, 11, 160, y + 13, sbuf,
-                     (hs_ok == 1) ? RGB(110, 231, 183) : ((hs_ok == 2) ? RGB(125, 211, 252) : th->txt_sub),
-                     255, ALIGN_CENTER);
+                     hs_ok ? RGB(110, 231, 183) : th->txt_sub, 255, ALIGN_CENTER);
     y += 34;
 
     /* Number display box */
@@ -611,84 +528,6 @@ static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     gfx_hit_add(g, 226, y, 76, 46, ACT_DIAL_DEL, 0);
 
     return y + 54;
-}
-
-static int draw_sub_bt(gfx_ctx_t *g, const gfx_theme_t *th)
-{
-    bt_load_state();
-    int y = 72;
-
-    /* Top control row: 蓝牙开关 | 扫描附近设备 */
-    gfx_round_rect(g, 10, y, 144, 42, 14,
-                   g_bt_powered ? RGB(16, 185, 129) : RGB(51, 65, 85),
-                   g_bt_powered ? 220 : 210, RGB(255, 255, 255), 40);
-    gfx_text_vcenter(g, FONT_UI, 13, 82, y + 21,
-                     g_bt_powered ? "蓝牙：已开启" : "蓝牙：已关闭", RGB(255, 255, 255), 255, ALIGN_CENTER);
-    gfx_hit_add(g, 10, y, 144, 42, ACT_BT_POWER, 0);
-
-    gfx_round_rect(g, 166, y, 144, 42, 14,
-                   g_bt_scanning ? RGB(245, 158, 11) : th->accent,
-                   225, RGB(255, 255, 255), 40);
-    gfx_text_vcenter(g, FONT_UI, 13, 238, y + 21,
-                     g_bt_scanning ? "扫描中..." : "扫描配对", RGB(255, 255, 255), 255, ALIGN_CENTER);
-    gfx_hit_add(g, 166, y, 144, 42, ACT_BT_SCAN, 0);
-    y += 52;
-
-    if (!g_bt_has_hci) {
-        gfx_glass_card(g, 10, y, 300, 74, 14, 0);
-        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 26, "未检测到蓝牙控制器 (hci0)", th->txt_main, 240, ALIGN_CENTER);
-        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 48, "请确认已刷入含 WCN7850 蓝牙驱动的固件", th->txt_muted, 220, ALIGN_CENTER);
-        return y + 86;
-    }
-
-    if (!g_bt_powered) {
-        gfx_glass_card(g, 10, y, 300, 66, 14, 0);
-        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 33, "点击左上角「蓝牙」开启并配对蓝牙耳麦", th->txt_sub, 240, ALIGN_CENTER);
-        return y + 78;
-    }
-
-    if (g_bt_dev_cnt == 0) {
-        gfx_glass_card(g, 10, y, 300, 72, 14, 0);
-        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 26,
-                         g_bt_scanning ? "正在搜索附近蓝牙耳麦..." : "暂无已发现的蓝牙设备",
-                         th->txt_main, 240, ALIGN_CENTER);
-        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 48, "请将蓝牙耳机置于配对模式后点击「扫描配对」", th->txt_muted, 220, ALIGN_CENTER);
-        return y + 84;
-    }
-
-    for (int i = 0; i < g_bt_dev_cnt; i++) {
-        const bt_dev_item_t *d = &g_bt_devs[i];
-        gfx_glass_card(g, 10, y, 300, 64, 14, d->connected);
-
-        char nfit[36];
-        utf8_fit_px(nfit, sizeof(nfit), d->name, FONT_UI, 14, 178);
-        gfx_text_vcenter(g, FONT_UI, 14, 22, y + 21, nfit,
-                         d->connected ? RGB(110, 231, 183) : th->txt_main, 255, ALIGN_LEFT);
-        char sub[48];
-        snprintf(sub, sizeof(sub), "%s · %s",
-                 d->connected ? "已连接(通话可用)" : (d->paired ? "已配对" : "可配对"), d->mac);
-        gfx_text_vcenter(g, FONT_UI, 10, 22, y + 44, sub, th->txt_muted, 230, ALIGN_LEFT);
-
-        if (d->connected) {
-            gfx_round_rect(g, 236, y + 16, 64, 32, 12, RGB(220, 38, 38), 225, RGB(255, 255, 255), 35);
-            gfx_text_vcenter(g, FONT_UI, 12, 268, y + 32, "断开", RGB(255, 255, 255), 255, ALIGN_CENTER);
-            gfx_hit_add(g, 232, y + 12, 72, 40, ACT_BT_DISCONNECT, i);
-        } else if (d->paired) {
-            gfx_round_rect(g, 204, y + 16, 54, 32, 12, RGB(16, 185, 129), 225, RGB(255, 255, 255), 35);
-            gfx_text_vcenter(g, FONT_UI, 12, 231, y + 32, "连接", RGB(255, 255, 255), 255, ALIGN_CENTER);
-            gfx_hit_add(g, 200, y + 12, 60, 40, ACT_BT_CONNECT, i);
-
-            gfx_round_rect(g, 264, y + 16, 36, 32, 12, RGB(71, 85, 105), 220, RGB(255, 255, 255), 30);
-            gfx_text_vcenter(g, FONT_UI, 12, 282, y + 32, "删", th->txt_main, 255, ALIGN_CENTER);
-            gfx_hit_add(g, 262, y + 12, 42, 40, ACT_BT_REMOVE, i);
-        } else {
-            gfx_round_rect(g, 236, y + 16, 64, 32, 12, th->accent, 230, RGB(255, 255, 255), 35);
-            gfx_text_vcenter(g, FONT_UI, 12, 268, y + 32, "配对", RGB(255, 255, 255), 255, ALIGN_CENTER);
-            gfx_hit_add(g, 232, y + 12, 72, 40, ACT_BT_PAIR, i);
-        }
-        y += 72;
-    }
-    return y + 12;
 }
 
 """ + draw_anchor, 1)
@@ -874,78 +713,25 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         voice_dtmf_async(ch);
         break;
     }
-    case ACT_BT_POWER:
-        bt_ctl_async("power", "toggle");
-        show_toast(nv, g_bt_powered ? "正在关闭蓝牙..." : "正在开启蓝牙...", now_ms);
-        break;
-    case ACT_BT_SCAN:
-        bt_ctl_async("scan", NULL);
-        show_toast(nv, "正在扫描附近蓝牙设备 (10s)...", now_ms);
-        break;
-    case ACT_BT_PAIR:
-        if (param >= 0 && param < g_bt_dev_cnt) {
-            bt_ctl_async("pair", g_bt_devs[param].mac);
-            show_toast(nv, "正在配对并连接蓝牙耳麦...", now_ms);
-        }
-        break;
-    case ACT_BT_CONNECT:
-        if (param >= 0 && param < g_bt_dev_cnt) {
-            bt_ctl_async("connect", g_bt_devs[param].mac);
-            show_toast(nv, "正在连接蓝牙耳麦...", now_ms);
-        }
-        break;
-    case ACT_BT_DISCONNECT:
-        if (param >= 0 && param < g_bt_dev_cnt) {
-            bt_ctl_async("disconnect", g_bt_devs[param].mac);
-            show_toast(nv, "正在断开蓝牙连接...", now_ms);
-        }
-        break;
-    case ACT_BT_REMOVE:
-        if (param >= 0 && param < g_bt_dev_cnt) {
-            bt_ctl_async("remove", g_bt_devs[param].mac);
-            show_toast(nv, "已移除配对记录", now_ms);
-        }
-        break;
     case ACT_CLOSE_MODAL:""", 1)
 
 # 6b. Add Dialpad shortcut card at top of SUB_VOICE_LOG
 vlog_anchor = "    /* Section 1: Voicemail Recordings */"
 assert vlog_anchor in s, "missing SUB_VOICE_LOG Section 1 anchor"
-s = s.replace(vlog_anchor, """    /* Quick Dialpad + Bluetooth Headset Pairing Cards */
+s = s.replace(vlog_anchor, """    /* Quick Dialpad Launch Card + USB Headset Status */
     {
         char hs_name[48] = "";
         int hs_ok = usb_headset_connected(hs_name, sizeof(hs_name));
-        gfx_glass_card(g, 10, y, 300, 56, 14, hs_ok > 0);
+        gfx_glass_card(g, 10, y, 300, 56, 14, hs_ok);
         gfx_round_rect(g, 20, y + 12, 32, 32, 10, RGB(16, 185, 129), 235, RGB(255, 255, 255), 40);
         gfx_icon_phone(g, 36, y + 28, RGB(255, 255, 255));
         gfx_text_vcenter(g, FONT_UI, 14, 60, y + 20, "打开拨号盘", th->txt_main, 255, ALIGN_LEFT);
-        const char *dsub = (hs_ok == 1) ? "Type-C 耳麦已就绪 · 自动优先使用"
-                          : ((hs_ok == 2) ? "蓝牙耳麦已就绪 · 自动使用蓝牙通话"
-                                          : "点击输入号码发起 VoNR/VoLTE 通话");
-        gfx_text_vcenter(g, FONT_UI, 11, 60, y + 38, dsub,
-                         (hs_ok == 1) ? RGB(110, 231, 183) : ((hs_ok == 2) ? RGB(125, 211, 252) : th->txt_sub),
-                         240, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 60, y + 38,
+                         hs_ok ? "Type-C 耳麦已就绪 · 点击拨打电话" : "点击输入号码发起 VoNR/VoLTE 通话",
+                         hs_ok ? RGB(110, 231, 183) : th->txt_sub, 240, ALIGN_LEFT);
         gfx_text_vcenter(g, FONT_UI, 14, 294, y + 28, "›", th->txt_muted, 220, ALIGN_RIGHT);
         gfx_hit_add(g, 10, y, 300, 56, ACT_OPEN_SUB, SUB_DIALER);
-        y += 64;
-
-        bt_load_state();
-        gfx_glass_card(g, 10, y, 300, 54, 14, g_bt_conn_name[0] != '\\0');
-        gfx_round_rect(g, 20, y + 11, 32, 32, 10, RGB(14, 165, 233), 230, RGB(255, 255, 255), 40);
-        gfx_text_vcenter(g, FONT_UI, 15, 36, y + 27, "BT", RGB(255, 255, 255), 255, ALIGN_CENTER);
-        gfx_text_vcenter(g, FONT_UI, 14, 60, y + 19, "蓝牙耳麦配对", th->txt_main, 255, ALIGN_LEFT);
-        char bsub[64];
-        if (g_bt_conn_name[0])
-            snprintf(bsub, sizeof(bsub), "已连接: %.22s · 点击管理", g_bt_conn_name);
-        else if (g_bt_powered)
-            snprintf(bsub, sizeof(bsub), "蓝牙已开启 · 点击扫描并配对耳机");
-        else
-            snprintf(bsub, sizeof(bsub), "点击开启蓝牙并配对蓝牙耳麦");
-        gfx_text_vcenter(g, FONT_UI, 11, 60, y + 37, bsub,
-                         g_bt_conn_name[0] ? RGB(125, 211, 252) : th->txt_sub, 240, ALIGN_LEFT);
-        gfx_text_vcenter(g, FONT_UI, 14, 294, y + 27, "›", th->txt_muted, 220, ALIGN_RIGHT);
-        gfx_hit_add(g, 10, y, 300, 54, ACT_OPEN_SUB, SUB_BT);
-        y += 64;
+        y += 66;
     }
 
     /* Section 1: Voicemail Recordings */""", 1)
@@ -1032,11 +818,11 @@ s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
 
 title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
 assert title_anchor in s, "missing SUB_BARK title anchor"
-s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_BT:        title = "蓝牙耳麦配对"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
+s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
 
 disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;"
 assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
-s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_BT:         end_y = draw_sub_bt(g, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
 
 # 6d. Enhance draw_call_modal: add In-Call DTMF keypad + green Answer button + USB headset status
 call_start_anchor = "    gfx_glass_card(g, 16, 74, 288, 330, 24, 1);"
@@ -1117,13 +903,8 @@ call_hint_anchor = '''    if (incoming) {
 assert call_hint_anchor in s, "missing draw_call_modal buttons anchor"
 s = s.replace(call_hint_anchor, '''    {
         char hs_name[48] = "";
-        int hs_m = usb_headset_connected(hs_name, sizeof(hs_name));
-        if (hs_m == 1) {
+        if (usb_headset_connected(hs_name, sizeof(hs_name))) {
             gfx_text_vcenter(g, FONT_UI, 11, 160, 304, "USB Type-C 耳麦已连接 · 本机音频通道", RGB(110, 231, 183), 245, ALIGN_CENTER);
-        } else if (hs_m == 2) {
-            char btline[72];
-            snprintf(btline, sizeof(btline), "蓝牙耳麦通话中: %.22s", hs_name[0] ? hs_name : "已连接");
-            gfx_text_vcenter(g, FONT_UI, 11, 160, 304, btline, RGB(125, 211, 252), 245, ALIGN_CENTER);
         }
     }
     if (incoming) {
