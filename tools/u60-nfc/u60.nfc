@@ -65,7 +65,7 @@ const methods = {
 				},
 				url: {
 					title: a.url_title ?? cur.url?.title ?? '个人主页',
-					uri:   a.url_uri   ?? cur.url?.uri   ?? ''
+					uri:   replace(trim(a.url_uri ?? cur.url?.uri ?? ''), /\s+/g, '')
 				},
 				shortcut: {
 					platform:   a.sc_platform   ?? cur.shortcut?.platform   ?? 'ios',
