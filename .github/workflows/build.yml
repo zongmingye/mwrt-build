@@ -115,28 +115,39 @@ jobs:
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
           python3 ../self/tools/patch-dts-bt.py kernel-7.3.9/sdx75-zte-mu5250.dts
 
-          # 1c. Install u60-bt-ctl + WCN7850 BT firmware symlinks + procd init scripts
-          mkdir -p rootfs-overlay/etc/init.d rootfs-overlay/etc/rc.d rootfs-overlay/usr/sbin rootfs-overlay/lib/firmware/qca
+          # 1c. Install u60-bt-ctl + runtime WCN7850 BT firmware loader + procd init scripts
+          mkdir -p rootfs-overlay/etc/init.d rootfs-overlay/etc/rc.d rootfs-overlay/usr/sbin
           cp ../self/tools/u60-bt-ctl rootfs-overlay/usr/sbin/u60-bt-ctl
           chmod 0755 rootfs-overlay/usr/sbin/u60-bt-ctl
-          ln -snf /proc/1/root/firmware/image/hmtbtfw20.tlv rootfs-overlay/lib/firmware/qca/hmtbtfw20.tlv
-          ln -snf /proc/1/root/firmware/image/hmtnv20.bin   rootfs-overlay/lib/firmware/qca/hmtnv20.bin
-          ln -snf /proc/1/root/firmware/image/hmtnv20.b2c   rootfs-overlay/lib/firmware/qca/hmtnv20.b2c
           cat > rootfs-overlay/etc/init.d/u60-bt <<'BTINIT'
           #!/bin/sh /etc/rc.common
-          START=91
+          START=12
           STOP=10
 
           start() {
               mkdir -p /lib/firmware/qca
-              [ -e /lib/firmware/qca/hmtbtfw20.tlv ] || ln -snf /proc/1/root/firmware/image/hmtbtfw20.tlv /lib/firmware/qca/hmtbtfw20.tlv
-              [ -e /lib/firmware/qca/hmtnv20.bin ]   || ln -snf /proc/1/root/firmware/image/hmtnv20.bin /lib/firmware/qca/hmtnv20.bin
-              [ -e /lib/firmware/qca/hmtnv20.b2c ]   || ln -snf /proc/1/root/firmware/image/hmtnv20.b2c /lib/firmware/qca/hmtnv20.b2c
-              (sleep 3; /usr/sbin/u60-bt-ctl status >/dev/null 2>&1) &
+              ln -snf /proc/1/root/firmware/image/hmtbtfw20.tlv /lib/firmware/qca/hmtbtfw20.tlv
+              ln -snf /proc/1/root/firmware/image/hmtnv20.bin   /lib/firmware/qca/hmtnv20.bin
+              ln -snf /proc/1/root/firmware/image/hmtnv20.b2c   /lib/firmware/qca/hmtnv20.b2c
+              # Also mirror into PID 1 host rootfs /lib/firmware/qca so kernel firmware_class finds it immediately
+              mkdir -p /proc/1/root/lib/firmware/qca 2>/dev/null || true
+              ln -snf /firmware/image/hmtbtfw20.tlv /proc/1/root/lib/firmware/qca/hmtbtfw20.tlv 2>/dev/null || true
+              ln -snf /firmware/image/hmtnv20.bin   /proc/1/root/lib/firmware/qca/hmtnv20.bin   2>/dev/null || true
+              ln -snf /firmware/image/hmtnv20.b2c   /proc/1/root/lib/firmware/qca/hmtnv20.b2c   2>/dev/null || true
+              (
+                  sleep 2
+                  if [ ! -d /sys/class/bluetooth/hci0 ] && [ -e /sys/bus/platform/drivers/qcom_geni_serial/98c000.serial ]; then
+                      echo 98c000.serial > /sys/bus/platform/drivers/qcom_geni_serial/unbind 2>/dev/null || true
+                      sleep 1
+                      echo 98c000.serial > /sys/bus/platform/drivers/qcom_geni_serial/bind 2>/dev/null || true
+                      sleep 2
+                  fi
+                  /usr/sbin/u60-bt-ctl status >/dev/null 2>&1
+              ) &
           }
           BTINIT
           chmod 0755 rootfs-overlay/etc/init.d/u60-bt
-          ln -snf ../init.d/u60-bt rootfs-overlay/etc/rc.d/S91u60-bt
+          ln -snf ../init.d/u60-bt rootfs-overlay/etc/rc.d/S12u60-bt
           ln -snf ../init.d/u60-bt rootfs-overlay/etc/rc.d/K10u60-bt
           cat > rootfs-overlay/etc/init.d/u60-stk-cat <<'STKINIT'
           #!/bin/sh /etc/rc.common
