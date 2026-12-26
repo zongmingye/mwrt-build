@@ -1,0 +1,90 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+const BIN = '/usr/sbin/u60-cell-opt';
+
+function run_json(args) {
+	let cmd = BIN;
+	for (let a in args) {
+		cmd += " '" + replace('' + a, /'/g, "'\\''") + "'";
+	}
+	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!p) return { ok: false, error: 'popen_failed' };
+	let out = p.read('all') ?? '';
+	p.close();
+	try {
+		return json(out);
+	} catch (e) {
+		return { ok: false, error: 'invalid_json' };
+	}
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return run_json(['status']);
+		}
+	},
+	logs: {
+		call: function() {
+			return run_json(['logs']);
+		}
+	},
+	optimize: {
+		call: function() {
+			let cur = run_json(['status']);
+			if (cur && cur.state && cur.state.optimizing) {
+				return { ok: false, error: '正在寻优测速中，请稍候' };
+			}
+			// Spawn detached so ubus never times out during 45-75s cell test
+			system(['sh', '-c', sprintf('%s optimize --force >/dev/null 2>&1 </dev/null &', BIN)]);
+			return { ok: true, started: true };
+		}
+	},
+	unlock: {
+		call: function() {
+			return run_json(['unlock', 'Web 端手动取消锁定']);
+		}
+	},
+	set_config: {
+		args: {
+			enabled: true,
+			auto_lock: true,
+			min_gain_pct: 5,
+			rsrp_drop_db: 12,
+			sinr_drop_db: 8,
+			oos_unlock_sec: 20,
+			max_candidates: 3,
+			speedtest_sec: 8,
+			cooldown_min: 10
+		},
+		call: function(req) {
+			return run_json(['set-config', sprintf('%J', req.args ?? {})]);
+		}
+	}
+};
+
+if (ARGV[0] == 'list') {
+	let desc = {};
+	for (let k, v in methods) desc[k] = v.args ?? {};
+	print(sprintf('%J\n', desc));
+	exit(0);
+}
+
+if (ARGV[0] == 'call') {
+	let fn = methods[ARGV[1]];
+	if (!fn) {
+		print(sprintf('%J\n', { ok: false, error: 'unknown method' }));
+		exit(1);
+	}
+	let raw = fs.stdin.read('all');
+	let args = {};
+	if (raw && length(trim(raw)) > 0) {
+		try { args = json(raw); } catch (e) {}
+	}
+	let out = fn.call({ args: args });
+	print(sprintf('%J\n', out ?? {}));
+	exit(0);
+}
