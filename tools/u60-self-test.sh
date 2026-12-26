@@ -9,10 +9,10 @@ FAIL=0
 WARN=0
 QUICK=0
 STRESS_SEC=0
-STRESS_DL_URL1="https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe"
-STRESS_DL_URL2="https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe"
+STRESS_DL_URL1="http://yun.mcloud.139.com/hongseyunpan/2.43G.zip"
+STRESS_DL_URL2="http://download.taobaocdn.com/wireless/taobao4android/latest/701483.apk"
 STRESS_UL_URL="https://test.ustc.edu.cn/backend/empty.php"
-STRESS_DL_STREAMS=8
+STRESS_DL_STREAMS=12
 STRESS_UL_STREAMS=4
 
 while [ $# -gt 0 ]; do
@@ -278,13 +278,13 @@ else
     warn "wlan2 AP down or hostapd not running"
 fi
 if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "bbr" ] && \
-   [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "6291456" ] && \
+   [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "10485760" ] && \
    [ "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')" = "4194304" ] && \
    [ "$(sysctl -n net.ipv4.tcp_ecn 2>/dev/null)" = "1" ] && \
    [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" = "0" ] && \
    [ "$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)" = "16384" ] && \
    [ "$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null)" = "3" ]; then
-    ok "TCP BBR + 6MB rmem / 4MB wmem + ECN=1 + smooth pacing (120/110, autocork=0)"
+    ok "TCP BBR + 10MB rmem / 4MB wmem + ECN=1 + smooth pacing (120/110, autocork=0)"
 else
     fail "TCP tuning incomplete (re-run /usr/sbin/u60-net-opt)"
 fi
