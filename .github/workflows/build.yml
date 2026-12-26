@@ -360,6 +360,8 @@ jobs:
           grep -q "boot-auto" rootfs-overlay/etc/init.d/u60-net-opt || { echo "missing boot-auto in u60-net-opt init"; exit 1; }
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
           grep -q "MENU_SEL" ../self/tools/u60-stk-cat.c || { echo "missing MENU_SEL IPC in u60-stk-cat.c"; exit 1; }
+          grep -q "u60-wifi-lowlat-v2" rootfs-overlay/usr/sbin/u60-wifi-mgr || { echo "missing u60-wifi-lowlat-v2 in u60-wifi-mgr"; exit 1; }
+          grep -q "u60-wifi-lowlat" rootfs-overlay/usr/libexec/u60-wifi-hapd.sh || { echo "missing u60-wifi-lowlat in u60-wifi-hapd.sh"; exit 1; }
           grep -q "^CONFIG_SND_USB_AUDIO=y$" kernel-7.3.9/kernel-7.3.9-u60pro.config || { echo "missing CONFIG_SND_USB_AUDIO=y"; exit 1; }
           if grep -Eq "^CONFIG_(BT|WIREGUARD)=" kernel-7.3.9/kernel-7.3.9-u60pro.config; then echo "unexpected CONFIG_BT/WIREGUARD in kernel config"; exit 1; fi
       - name: Build (README step 3)
@@ -375,40 +377,46 @@ jobs:
           grep -q "B31" u60-install.sh
           cd ..
           python3 tests/check-boot-installer.py release/mwrt-u60pro-7.3.9-installer.tar.gz
-          LIST=$(tar -tzf release/mwrt-u60pro-7.3.9-installer.tar.gz)
-          echo "$LIST" | grep -Eq '^rootfs/usr/(s?bin)/tcpdump$' || { echo "missing tcpdump in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/bin/tcpdump-full$' || { echo "missing tcpdump-full in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/bin/u60-ims-tap$' || { echo "missing u60-ims-tap in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-stk-cat$' || { echo "missing u60-stk-cat in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-usb-headset$' || { echo "missing u60-usb-headset in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S92u60-stk-cat$' || { echo "missing S92u60-stk-cat in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-stk-cat$' || { echo "missing K10u60-stk-cat in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S93u60-usb-headset$' || { echo "missing S93u60-usb-headset in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-usb-headset$' || { echo "missing K10u60-usb-headset in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/bin/iperf3$' || { echo "missing iperf3 in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-iperf-runner$' || { echo "missing u60-iperf-runner in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.iperf$' || { echo "missing u60.iperf in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/iperf.js$' || { echo "missing iperf.js in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-pcap-runner$' || { echo "missing u60-pcap-runner in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.pcap$' || { echo "missing u60.pcap in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/www/cgi-bin/u60-pcap-dl$' || { echo "missing u60-pcap-dl in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' || { echo "missing pcap.js in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-weather-ctl$' || { echo "missing u60-weather-ctl in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-usage-ctl$' || { echo "missing u60-usage-ctl in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-net-opt$' || { echo "missing u60-net-opt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-self-test$' || { echo "missing u60-self-test in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-cell-opt$' || { echo "missing u60-cell-opt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S96u60-cell-opt$' || { echo "missing S96u60-cell-opt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-cell-opt$' || { echo "missing K10u60-cell-opt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.cellopt$' || { echo "missing u60.cellopt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/cellopt.js$' || { echo "missing cellopt.js in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/usr/share/rpcd/acl.d/luci-u60-zram.json$' || { echo "missing luci-u60-zram.json in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/uci-defaults/99-u60-zram-ui$' || { echo "missing 99-u60-zram-ui in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S95u60-net-opt$' || { echo "missing S95u60-net-opt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-net-opt$' || { echo "missing K10u60-net-opt in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/S94u60-weather$' || { echo "missing S94u60-weather in installer"; exit 1; }
-          echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-weather$' || { echo "missing K10u60-weather in installer"; exit 1; }
-          if echo "$LIST" | grep -Eq 'u60-bt|bluetoothd|openclash|mihomo|u60-clash-ctl|wireguard|u60-nfc-writer|u60-nfc-ctl|u60/nfc\.js'; then echo "unexpected BT/OpenClash/Mihomo/WireGuard/NFC files in installer"; exit 1; fi
+          tar -tzf release/mwrt-u60pro-7.3.9-installer.tar.gz > /tmp/pkg.list
+          grep -Eq '^rootfs/usr/(s?bin)/tcpdump$' /tmp/pkg.list || { echo "missing tcpdump in installer"; exit 1; }
+          grep -q '^rootfs/usr/bin/tcpdump-full$' /tmp/pkg.list || { echo "missing tcpdump-full in installer"; exit 1; }
+          grep -q '^rootfs/usr/bin/u60-ims-tap$' /tmp/pkg.list || { echo "missing u60-ims-tap in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-stk-cat$' /tmp/pkg.list || { echo "missing u60-stk-cat in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-usb-headset$' /tmp/pkg.list || { echo "missing u60-usb-headset in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/S92u60-stk-cat$' /tmp/pkg.list || { echo "missing S92u60-stk-cat in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/K10u60-stk-cat$' /tmp/pkg.list || { echo "missing K10u60-stk-cat in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/S93u60-usb-headset$' /tmp/pkg.list || { echo "missing S93u60-usb-headset in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/K10u60-usb-headset$' /tmp/pkg.list || { echo "missing K10u60-usb-headset in installer"; exit 1; }
+          grep -q '^rootfs/usr/bin/iperf3$' /tmp/pkg.list || { echo "missing iperf3 in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-iperf-runner$' /tmp/pkg.list || { echo "missing u60-iperf-runner in installer"; exit 1; }
+          grep -q '^rootfs/usr/libexec/rpcd/u60.iperf$' /tmp/pkg.list || { echo "missing u60.iperf in installer"; exit 1; }
+          grep -q '^rootfs/www/luci-static/resources/view/u60/iperf.js$' /tmp/pkg.list || { echo "missing iperf.js in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-pcap-runner$' /tmp/pkg.list || { echo "missing u60-pcap-runner in installer"; exit 1; }
+          grep -q '^rootfs/usr/libexec/rpcd/u60.pcap$' /tmp/pkg.list || { echo "missing u60.pcap in installer"; exit 1; }
+          grep -q '^rootfs/www/cgi-bin/u60-pcap-dl$' /tmp/pkg.list || { echo "missing u60-pcap-dl in installer"; exit 1; }
+          grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' /tmp/pkg.list || { echo "missing pcap.js in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-weather-ctl$' /tmp/pkg.list || { echo "missing u60-weather-ctl in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-usage-ctl$' /tmp/pkg.list || { echo "missing u60-usage-ctl in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-net-opt$' /tmp/pkg.list || { echo "missing u60-net-opt in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-self-test$' /tmp/pkg.list || { echo "missing u60-self-test in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-cell-opt$' /tmp/pkg.list || { echo "missing u60-cell-opt in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/S96u60-cell-opt$' /tmp/pkg.list || { echo "missing S96u60-cell-opt in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/K10u60-cell-opt$' /tmp/pkg.list || { echo "missing K10u60-cell-opt in installer"; exit 1; }
+          grep -q '^rootfs/usr/libexec/rpcd/u60.cellopt$' /tmp/pkg.list || { echo "missing u60.cellopt in installer"; exit 1; }
+          grep -q '^rootfs/www/luci-static/resources/view/u60/cellopt.js$' /tmp/pkg.list || { echo "missing cellopt.js in installer"; exit 1; }
+          grep -q '^rootfs/usr/share/rpcd/acl.d/luci-u60-zram.json$' /tmp/pkg.list || { echo "missing luci-u60-zram.json in installer"; exit 1; }
+          grep -q '^rootfs/etc/uci-defaults/99-u60-zram-ui$' /tmp/pkg.list || { echo "missing 99-u60-zram-ui in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/S95u60-net-opt$' /tmp/pkg.list || { echo "missing S95u60-net-opt in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/K10u60-net-opt$' /tmp/pkg.list || { echo "missing K10u60-net-opt in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/S94u60-weather$' /tmp/pkg.list || { echo "missing S94u60-weather in installer"; exit 1; }
+          grep -q '^rootfs/etc/rc.d/K10u60-weather$' /tmp/pkg.list || { echo "missing K10u60-weather in installer"; exit 1; }
+          BAD=$(grep -E '(u60-bt|bluetoothd|etc/openclash|etc/init\.d/openclash|luci-app-openclash|usr/bin/mihomo|u60-clash-ctl|usr/bin/wg($|/)|wireguard\.ko|lib/apk/packages/.*wireguard|u60-nfc-writer|u60-nfc-ctl|u60/nfc\.js)' /tmp/pkg.list || true)
+          if [ -n "$BAD" ]; then
+            echo "unexpected BT/OpenClash/Mihomo/WireGuard/NFC files in installer:"
+            echo "$BAD"
+            exit 1
+          fi
+          rm -f /tmp/pkg.list
           echo "[OK] Verified lean, stable U60 Pro firmware (tcpdump-full, u60-ims-tap, STK, USB audio, iperf3, weather, u60-net-opt, u60-self-test; zero BT/OpenClash/Mihomo/WireGuard/NFC)!"
       - name: "Verify 4/4: boot image checks (size, Android boot v2 header, AVB_LE RSA signature)"
         run: |
