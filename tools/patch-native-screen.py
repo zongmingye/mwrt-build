@@ -170,6 +170,7 @@ static void voice_dtmf_async(char digit)
 static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th);
 static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
 static int draw_sub_weather(gfx_ctx_t *g, const gfx_theme_t *th);
+static int draw_sub_cellopt(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
 
 /* -------------------- Weather & OpenClash State Caches -------------------- */
 typedef struct {
