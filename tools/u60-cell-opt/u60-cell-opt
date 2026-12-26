@@ -190,6 +190,17 @@ function load_state() {
 	return st;
 }
 
+function get_modem_snap() {
+	let out = sh_out('u60-ctl status 2>/dev/null');
+	if (!out) return null;
+	try { return json(out); } catch (e) { return null; }
+}
+
+function get_modem_lock() {
+	let ml = read_json(MODEM_LOCK_F, {});
+	return (type(ml) == 'object') ? ml : {};
+}
+
 function read_location_city(tac) {
 	let wx = fs.readfile(WX_STATE_F) ?? '';
 	let m = match(wx, /(?:^|\n)city=([^\r\n]+)/);
@@ -320,17 +331,6 @@ function acquire_lock() {
 
 function release_lock() {
 	system(['rm', '-rf', LOCK_DIR]);
-}
-
-function get_modem_snap() {
-	let out = sh_out('u60-ctl status 2>/dev/null');
-	if (!out) return null;
-	try { return json(out); } catch (e) { return null; }
-}
-
-function get_modem_lock() {
-	let ml = read_json(MODEM_LOCK_F, {});
-	return (type(ml) == 'object') ? ml : {};
 }
 
 function get_neighbors() {
