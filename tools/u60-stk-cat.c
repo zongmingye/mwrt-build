@@ -707,6 +707,19 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
 }
 
 int main(int argc, char **argv) {
+    if (!getenv("TZ") || !*getenv("TZ")) {
+        char tzbuf[64] = "CST-8";
+        FILE *ftz = fopen("/etc/TZ", "r");
+        if (ftz) {
+            if (fgets(tzbuf, sizeof(tzbuf), ftz)) {
+                size_t l = strlen(tzbuf);
+                while (l > 0 && (tzbuf[l - 1] == '\n' || tzbuf[l - 1] == '\r' || tzbuf[l - 1] == ' '))
+                    tzbuf[--l] = '\0';
+            }
+            fclose(ftz);
+        }
+        if (tzbuf[0]) { setenv("TZ", tzbuf, 1); tzset(); }
+    }
     int auto_menu_id = 0;
     int test_mode = 0;
     for (int i = 1; i < argc; i++) {
