@@ -97,9 +97,10 @@ function barPct(mbps) {
 	return Math.max(3, pct);
 }
 
-function dirLabel(d) {
-	if (d === 'download') return '下行 (U60 → 终端)';
-	if (d === 'upload') return '上行 (终端 → U60)';
+function dirLabel(d, peerName) {
+	var name = (peerName && String(peerName).trim()) ? String(peerName).trim() : '终端';
+	if (d === 'download') return '下行 (U60 → ' + name + ')';
+	if (d === 'upload') return '上行 (' + name + ' → U60)';
 	if (d === 'bidir') return '双向同时';
 	if (d === 'both') return '上下行依次';
 	return '空闲';
@@ -161,10 +162,12 @@ return view.extend({
 			'.u60-ipf-err { color: #ef4444; font-size: 13px; margin-top: 8px; font-weight: 500; }'
 		].join('\n'));
 
+		var elDlTitle = E('span', {}, '↓ 下行速率 (U60 → 终端)');
 		var elDlVal = E('span', { 'class': 'u60-ipf-val u60-ipf-dl' }, '0.0');
 		var elDlPeak = E('span', {}, '峰值: 0.0 Mbps');
 		var elDlBar = E('div', { 'class': 'u60-ipf-bar-dl', 'style': 'width:0%' });
 
+		var elUlTitle = E('span', {}, '↑ 上行速率 (终端 → U60)');
 		var elUlVal = E('span', { 'class': 'u60-ipf-val u60-ipf-ul' }, '0.0');
 		var elUlPeak = E('span', {}, '峰值: 0.0 Mbps');
 		var elUlBar = E('div', { 'class': 'u60-ipf-bar-ul', 'style': 'width:0%' });
@@ -185,10 +188,11 @@ return view.extend({
 		var btnSrvToggle = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, '启动服务端');
 		var elCmdBox = E('div', {});
 
-		function renderCmds(ip, port) {
+		function renderCmds(ip, port, peerName) {
+			var name = (peerName && String(peerName).trim()) ? String(peerName).trim() : '终端';
 			var cmds = [
-				{ tag: '下行 (U60→终端)', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' -R -P 4' },
-				{ tag: '上行 (终端→U60)', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' -P 4' },
+				{ tag: '下行 (U60→' + name + ')', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' -R -P 4' },
+				{ tag: '上行 (' + name + '→U60)', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' -P 4' },
 				{ tag: '双向同时测速', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' --bidir -P 4' },
 				{ tag: '持续双向打流 (无线连续性，Ctrl+C 停止)', cmd: 'iperf3 -c ' + ip + ' -p ' + port + ' --bidir -P 4 -t 0' }
 			];
@@ -208,7 +212,7 @@ return view.extend({
 				]));
 			});
 		}
-		renderCmds(lanIp, srvPort);
+		renderCmds(lanIp, srvPort, '终端');
 
 		/* Client controls */
 		var selClient = E('select', { 'style': 'min-width:170px' });
@@ -231,17 +235,71 @@ return view.extend({
 			E('option', { 'value': '4', 'selected': 'selected' }, '4 线程'),
 			E('option', { 'value': '8' }, '8 线程')
 		]);
+		var optModeDl = E('option', { 'value': 'download' }, '仅下行 (U60→终端)');
+		var optModeUl = E('option', { 'value': 'upload' }, '仅上行 (终端→U60)');
 		var selMode = E('select', { 'style': 'width:128px' }, [
 			E('option', { 'value': 'both', 'selected': 'selected' }, '上下行依次'),
-			E('option', { 'value': 'download' }, '仅下行 (U60→终端)'),
-			E('option', { 'value': 'upload' }, '仅上行 (终端→U60)'),
+			optModeDl,
+			optModeUl,
 			E('option', { 'value': 'bidir' }, '双向同时')
 		]);
 		var btnCliStart = E('button', { 'class': 'btn cbi-button cbi-button-action' }, '开始测速');
 		var btnCliStop = E('button', { 'class': 'btn cbi-button cbi-button-reset', 'style': 'display:none' }, '停止测速');
 
+		var curState = st;
+		var clientNameMap = {};
+
+		function resolveClientName(ip) {
+			var k = (ip || '').trim();
+			return (k && clientNameMap[k]) ? clientNameMap[k] : '';
+		}
+
+		function fmtPeerWithName(ip) {
+			var k = (ip || '').trim();
+			if (!k) return '--';
+			var nm = resolveClientName(k);
+			return nm ? (nm + ' (' + k + ')') : k;
+		}
+
+		function activeClientLabel(live) {
+			if (live && live.active && live.peer_ip)
+				return resolveClientName(live.peer_ip) || live.peer_ip;
+			if (selClient.value)
+				return resolveClientName(selClient.value) || selClient.value;
+			var tip = (inpTarget.value || '').trim();
+			if (tip)
+				return resolveClientName(tip) || tip;
+			if (live && live.peer_ip)
+				return resolveClientName(live.peer_ip) || '终端';
+			return '终端';
+		}
+
+		function updateClientTitles(live) {
+			var cname = activeClientLabel(live);
+			elDlTitle.textContent = '↓ 下行速率 (U60 → ' + cname + ')';
+			elUlTitle.textContent = '↑ 上行速率 (' + cname + ' → U60)';
+			optModeDl.textContent = '仅下行 (U60→' + cname + ')';
+			optModeUl.textContent = '仅上行 (' + cname + '→U60)';
+			if (live) {
+				var peerLbl = live.peer_ip ? (resolveClientName(live.peer_ip) || '终端') : cname;
+				elMetaDir.textContent = '方向: ' + dirLabel(live.direction, peerLbl) + (live.continuous ? ' · 持续打流' : '');
+				elMetaPeer.textContent = '对端: ' + fmtPeerWithName(live.peer_ip);
+			}
+			var s = curState || {};
+			renderCmds(s.lan_ip || '192.168.0.1', s.server_running ? s.server_port : (Number(inpSrvPort.value) || 5201), cname);
+			return cname;
+		}
+
 		selClient.addEventListener('change', function() {
 			if (selClient.value) inpTarget.value = selClient.value;
+			updateClientTitles((curState && curState.live) || {});
+		});
+
+		inpTarget.addEventListener('input', function() {
+			var tip = (inpTarget.value || '').trim();
+			if (tip && clientNameMap[tip]) selClient.value = tip;
+			else if (selClient.value && selClient.value !== tip) selClient.value = '';
+			updateClientTitles((curState && curState.live) || {});
 		});
 
 		/* History table */
@@ -254,17 +312,21 @@ return view.extend({
 			}
 		}, '清空记录');
 
-		var curState = st;
-
 		function updateClientsDropdown(clients) {
 			var curVal = selClient.value;
+			var tip = (inpTarget.value || '').trim();
+			var newMap = {};
 			selClient.innerHTML = '';
 			selClient.appendChild(E('option', { 'value': '' }, '-- 选择在线终端 --'));
 			(clients || []).forEach(function(c) {
+				if (c.ip && c.name && c.name !== c.ip)
+					newMap[c.ip] = c.name;
 				var label = (c.name && c.name !== c.ip) ? (c.name + ' (' + c.ip + ')') : c.ip;
 				selClient.appendChild(E('option', { 'value': c.ip }, label));
 			});
+			clientNameMap = newMap;
 			if (curVal) selClient.value = curVal;
+			else if (tip && newMap[tip]) selClient.value = tip;
 		}
 
 		function applyState(s) {
@@ -291,8 +353,7 @@ return view.extend({
 				elStatusBadge.textContent = '空闲';
 			}
 
-			elMetaPeer.textContent = '对端: ' + (live.peer_ip || '--');
-			elMetaDir.textContent = '方向: ' + dirLabel(live.direction) + (live.continuous ? ' · 持续打流' : '');
+			updateClientTitles(live);
 			elMetaTime.textContent = '耗时: ' + fmtDur(live.elapsed_s) + (live.duration > 0 ? (' / ' + fmtDur(live.duration)) : '');
 			elMetaRetr.textContent = '重传: ' + (live.retrans || 0);
 			elMetaDrop.textContent = '断流(<1M): ' + (live.drop_cnt || 0);
@@ -322,7 +383,6 @@ return view.extend({
 				btnSrvToggle.className = 'btn cbi-button cbi-button-apply';
 				inpSrvPort.disabled = false;
 			}
-			renderCmds(s.lan_ip || '192.168.0.1', s.server_running ? s.server_port : (Number(inpSrvPort.value) || 5201));
 
 			/* Client running status */
 			btnCliStart.disabled = !!s.client_running;
@@ -341,7 +401,7 @@ return view.extend({
 					elHistBody.appendChild(E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td' }, h.time || '--'),
 						E('td', { 'class': 'td' }, h.mode || '--'),
-						E('td', { 'class': 'td' }, h.peer_ip || '--'),
+						E('td', { 'class': 'td' }, fmtPeerWithName(h.peer_ip)),
 						E('td', { 'class': 'td', 'style': 'font-weight:600;color:#0ea5e9;' }, h.down_mbps > 0 ? (fmtRate(h.down_mbps) + ' Mbps') : '--'),
 						E('td', { 'class': 'td', 'style': 'font-weight:600;color:#10b981;' }, h.up_mbps > 0 ? (fmtRate(h.up_mbps) + ' Mbps') : '--'),
 						E('td', { 'class': 'td' }, fmtRate(h.duration_s) + 's')
@@ -411,12 +471,12 @@ return view.extend({
 			/* Live Downlink & Uplink Gauges */
 			E('div', { 'class': 'u60-ipf-grid' }, [
 				E('div', { 'class': 'u60-ipf-card u60-ipf-gauge' }, [
-					E('div', { 'class': 'u60-ipf-label' }, [ E('span', {}, '↓ 下行速率 (U60 → 终端)'), elDlPeak ]),
+					E('div', { 'class': 'u60-ipf-label' }, [ elDlTitle, elDlPeak ]),
 					E('div', {}, [ elDlVal, E('span', { 'class': 'u60-ipf-unit' }, 'Mbps') ]),
 					E('div', { 'class': 'u60-ipf-bar-bg' }, [ elDlBar ])
 				]),
 				E('div', { 'class': 'u60-ipf-card u60-ipf-gauge' }, [
-					E('div', { 'class': 'u60-ipf-label' }, [ E('span', {}, '↑ 上行速率 (终端 → U60)'), elUlPeak ]),
+					E('div', { 'class': 'u60-ipf-label' }, [ elUlTitle, elUlPeak ]),
 					E('div', {}, [ elUlVal, E('span', { 'class': 'u60-ipf-unit' }, 'Mbps') ]),
 					E('div', { 'class': 'u60-ipf-bar-bg' }, [ elUlBar ])
 				])
@@ -477,7 +537,7 @@ return view.extend({
 						E('tr', { 'class': 'tr table-titles' }, [
 							E('th', { 'class': 'th' }, '时间'),
 							E('th', { 'class': 'th' }, '模式'),
-							E('th', { 'class': 'th' }, '终端 IP'),
+							E('th', { 'class': 'th' }, '终端'),
 							E('th', { 'class': 'th' }, '下行速率'),
 							E('th', { 'class': 'th' }, '上行速率'),
 							E('th', { 'class': 'th' }, '耗时')
