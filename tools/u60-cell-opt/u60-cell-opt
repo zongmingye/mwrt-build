@@ -42,7 +42,7 @@ const DEFAULT_CFG = {
 	oos_unlock_sec: 20,
 	max_candidates: 3,
 	speedtest_sec: 8,
-	cooldown_min: 10
+	cooldown_min: 60
 };
 
 function sleep_s(sec) {
@@ -840,6 +840,11 @@ function run_optimize(trigger_reason, force) {
 	}
 }
 
+function primary_band(b) {
+	let m = match('' + (b ?? ''), /(n[0-9]+)/);
+	return m ? m[1] : '';
+}
+
 function run_daemon() {
 	append_log('u60-cell-opt 守护进程启动，等待基带就绪 (25s)...');
 	sleep_s(25);
@@ -858,6 +863,8 @@ function run_daemon() {
 	let low_rsrp_cnt = 0;
 	let low_sinr_cnt = 0;
 	let drift_cnt = 0;
+	let auto_tac_cnt = 0;
+	let auto_move_cnt = 0;
 	let tick = 0;
 
 	while (true) {
@@ -885,10 +892,12 @@ function run_daemon() {
 		let cur_sinr = snap.modem.sinr != null ? num(snap.modem.sinr, 0) : 0;
 		let cur_pci = int(num(snap.modem.pci, 0));
 		let cur_tac = '' + (snap.modem.tac ?? '');
+		let cur_band = '' + (snap.modem.band ?? '');
 		let rx_bps = num(snap.rx_bps, 0);
-		let traffic_idle = (rx_bps < 4000000); // < 32 Mbps
+		let traffic_idle = (rx_bps < 32768); // < 32 KB/s: never interrupt active browsing/streaming
 
 		if (is_locked) {
+			auto_tac_cnt = 0; auto_move_cnt = 0;
 			// Failsafe OOS unlock (even if enabled=false, protect connectivity!)
 			if (!reg || !has_wan) {
 				oos_sec += 15;
@@ -917,13 +926,13 @@ function run_daemon() {
 					drift_cnt = 0;
 				}
 
-				if (low_rsrp_cnt >= 3) {
+				if (low_rsrp_cnt >= 4) {
 					do_unlock(sprintf('位置移动/信号衰减: RSRP %.1f→%.1f dBm', bl.rsrp, cur_rsrp), true);
 					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
-				} else if (low_sinr_cnt >= 4) {
+				} else if (low_sinr_cnt >= 5) {
 					do_unlock(sprintf('干扰恶化/位置移动: SINR %.1f→%.1f dB', bl.sinr, cur_sinr), true);
 					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
-				} else if (drift_cnt >= 2) {
+				} else if (drift_cnt >= 3) {
 					do_unlock(sprintf('小区/TAC 漂移: PCI %d→%d, TAC %s→%s', locked_pci, cur_pci, bl.tac, cur_tac), true);
 					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
 				}
@@ -933,42 +942,69 @@ function run_daemon() {
 
 		// Unlocked (AUTO) mode
 		oos_sec = 0; low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
-		if (!cfg.enabled) continue;
+		if (!cfg.enabled) { auto_tac_cnt = 0; auto_move_cnt = 0; continue; }
 
 		// Pending re-optimization after movement unlock
 		if (st.pending_reopt && reg && has_wan) {
 			let since_unlock = now_ts() - num(st.last_unlock_ts, 0);
 			if (since_unlock >= 15 && traffic_idle) {
+				auto_tac_cnt = 0; auto_move_cnt = 0;
 				run_optimize('设备移动后自动重新择优', true);
 				continue;
 			}
 		}
 
-		// Periodic movement fingerprint check while in AUTO (every 60s)
-		if ((tick % 4) == 0 && reg && has_wan && st.baseline && traffic_idle) {
+		// Strict movement fingerprint check while in AUTO (prevents stationary n41<->n28 flapping)
+		if (reg && has_wan && st.baseline && traffic_idle) {
 			let since_opt = now_ts() - num(st.last_opt_ts, 0);
 			if (since_opt >= cfg.cooldown_min * 60) {
 				let bl = st.baseline;
 				let moved = false;
 				let reason = '';
 				if (bl.tac != '' && cur_tac != '' && cur_tac != bl.tac) {
-					moved = true;
-					reason = sprintf('检测到 TAC 变化 (%s→%s)，自动重新择优', bl.tac, cur_tac);
-				} else {
-					let nbrs = get_neighbors();
-					let cur_top = top_neighbor_pcis(nbrs, 5);
-					let ov = pci_overlap(bl.top_pcis ?? [], cur_top);
-					let dr = cur_rsrp - bl.rsrp;
-					if (dr < 0) dr = -dr;
-					if (ov < 0.4 && dr >= 8.0) {
+					auto_tac_cnt++;
+					auto_move_cnt = 0;
+					if (auto_tac_cnt >= 2) {
 						moved = true;
-						reason = sprintf('检测到环境移动 (邻区重合度 %.0f%%, RSRP 变化 %.1f dB)，自动重新择优', ov * 100, dr);
+						reason = sprintf('检测到 TAC 变化 (%s→%s)，自动重新择优', bl.tac, cur_tac);
+					}
+				} else {
+					auto_tac_cnt = 0;
+					let bl_pb = primary_band(bl.band);
+					let cur_pb = primary_band(cur_band);
+					if (bl_pb != '' && cur_pb != '' && bl_pb == cur_pb) {
+						let nbrs = get_neighbors();
+						let bl_top = bl.top_pcis ?? [];
+						let cur_top = top_neighbor_pcis(nbrs, 5);
+						let dr = cur_rsrp - bl.rsrp;
+						if (dr < 0) dr = -dr;
+						if (length(bl_top) >= 2 && length(cur_top) >= 2) {
+							let ov = pci_overlap(bl_top, cur_top);
+							if (ov == 0 && dr >= 15.0) {
+								auto_move_cnt++;
+								if (auto_move_cnt >= 3) {
+									moved = true;
+									reason = sprintf('检测到环境移动 (同频 %s, 邻区重合度 0%%, RSRP 变化 %.1f dB)，自动重新择优', cur_pb, dr);
+								}
+							} else {
+								auto_move_cnt = 0;
+							}
+						} else {
+							auto_move_cnt = 0;
+						}
+					} else {
+						auto_move_cnt = 0;
 					}
 				}
 				if (moved) {
+					auto_tac_cnt = 0; auto_move_cnt = 0;
 					run_optimize(reason, false);
 				}
+			} else {
+				auto_tac_cnt = 0; auto_move_cnt = 0;
 			}
+		} else if (!traffic_idle) {
+			auto_tac_cnt = 0; auto_move_cnt = 0;
 		}
 	}
 }
