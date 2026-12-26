@@ -199,10 +199,19 @@ if strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-weather.state" && 
 else
     fail "u60-screen-ui missing custom feature markers"
 fi
-if [ -d /sys/bus/i2c/drivers/sitronix_ts_i2c ] && [ -d /sys/class/leds/led:lcd ]; then
-    ok "Touchscreen (sitronix_ts_i2c) & LCD backlight (/sys/class/leds/led:lcd) ready"
+TS_EV=$(awk '/N: Name="sitronix_ts_i2c"/{f=1} f && /H: Handlers=/{for(i=1;i<=NF;i++) if($i~/^event[0-9]+$/) print $i; exit}' /proc/bus/input/devices 2>/dev/null || true)
+UI_PID=$(pidof u60-screen-ui 2>/dev/null | awk '{print $1}')
+UI_HAS_TS=0
+if [ -n "$TS_EV" ] && [ -n "$UI_PID" ] && ls -l "/proc/$UI_PID/fd/" 2>/dev/null | grep -q "/dev/input/$TS_EV"; then
+    UI_HAS_TS=1
+fi
+if [ -e /sys/bus/i2c/devices/1-0055/driver ] && \
+   [ "$UI_HAS_TS" -eq 1 ] && \
+   [ -d /sys/class/leds/led:lcd ] && \
+   grep -q "u60-touch-rebind-guard" /etc/init.d/u60-screen 2>/dev/null; then
+    ok "Touchscreen (1-0055 bound -> /dev/input/$TS_EV open in UI + rebind guard) & LCD backlight ready"
 else
-    fail "Touchscreen or LCD backlight driver missing"
+    fail "Touchscreen not bound/open in u60-screen-ui (driver=$([ -e /sys/bus/i2c/devices/1-0055/driver ] && echo yes || echo no), ts_ev=${TS_EV:-none}, ui_open=${UI_HAS_TS})"
 fi
 INIT_BAD=""
 for s in /etc/init.d/u60-screen /etc/init.d/u60-stk-cat /etc/init.d/u60-usb-headset /etc/init.d/u60-weather /etc/init.d/u60-net-opt /etc/init.d/u60-cell-opt; do
@@ -441,6 +450,13 @@ if [ "$BAT_CAP" != "?" ]; then
     ok "Battery telemetry OK (${BAT_CAP}%, ${BAT_ST})"
 else
     warn "Battery telemetry unavailable"
+fi
+if grep -q "/bin/nice -n 10.*stream-neighbors.*15" /usr/bin/u60-ctl 2>/dev/null && \
+   grep -q "/bin/nice -n 10" /usr/libexec/u60-voice-env.sh 2>/dev/null && \
+   grep -q "!document.hidden" /www/luci-static/resources/view/u60/neighbors.js 2>/dev/null; then
+    ok "CPU hygiene OK (diag-router & stream-neighbors nice -n 10, TTL=15s, neighbors hidden-pause)"
+else
+    fail "CPU hygiene patches missing (u60-ctl / u60-voice-env.sh / neighbors.js)"
 fi
 
 # ------------------------------------------------------------------

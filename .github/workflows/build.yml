@@ -102,6 +102,7 @@ jobs:
           #     Preserve upstream rootfs-overlay/sbin/poweroff (clean root PID-ns busybox poweroff -f, otg_powerbank 0, Type-C [source] guard)
           python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
+          python3 ../self/tools/patch-u60-touch-cpu.py .
           python3 - <<'PYPOFF'
           from pathlib import Path
           for p in [Path('rootfs-overlay/etc/init.d/u60-screen'), Path('scripts/rootfs-overlay/etc/init.d/u60-screen')]:
@@ -346,6 +347,11 @@ jobs:
           grep -q "u60-wifi-lowlat" rootfs-overlay/usr/libexec/u60-wifi-hapd.sh || { echo "missing u60-wifi-lowlat in u60-wifi-hapd.sh"; exit 1; }
           python3 ../self/tools/ci-ui-verify.py .
           grep -q "u60_syscore_shutdown" kernel-7.3.9/qcom_gunyah_failsafe.c || { echo "missing u60_syscore_shutdown in qcom_gunyah_failsafe.c"; exit 1; }
+          grep -q "u60-touch-probe-retry" kernel-7.3.9/sitronix_mu5250_ts.c || { echo "missing u60-touch-probe-retry in sitronix_mu5250_ts.c"; exit 1; }
+          grep -q "u60-touch-rebind-guard" rootfs-overlay/etc/init.d/u60-screen || { echo "missing u60-touch-rebind-guard in u60-screen"; exit 1; }
+          grep -q "/bin/nice -n 10.*stream-neighbors.*15" rootfs-overlay/usr/bin/u60-ctl || { echo "missing nice/15s stream-neighbors in u60-ctl"; exit 1; }
+          grep -q "/bin/nice -n 10" rootfs-overlay/usr/libexec/u60-voice-env.sh || { echo "missing nice in u60-voice-env.sh"; exit 1; }
+          grep -q "!document.hidden" rootfs-overlay/www/luci-static/resources/view/u60/neighbors.js || { echo "missing !document.hidden in neighbors.js"; exit 1; }
           grep -q "SYS_POWER_OFF" kernel-7.3.9/qcom_gunyah_failsafe.c || { echo "missing SYS_POWER_OFF handling in qcom_gunyah_failsafe.c"; exit 1; }
           grep -q "mode-poweroff = <0x20>;" kernel-7.3.9/sdx75-zte-mu5250.dts || { echo "missing mode-poweroff = <0x20>; in sdx75-zte-mu5250.dts"; exit 1; }
           grep -q "U60_REBOOT_MODE_POWEROFF_MAGIC" kernel-7.3.9/patches/linux-7.3.9-u60pro-core.patch || { echo "missing U60_REBOOT_MODE_POWEROFF_MAGIC in core patch"; exit 1; }
@@ -399,6 +405,9 @@ jobs:
           grep -q '^rootfs/usr/sbin/u60-zram-ui-sync$' /tmp/pkg.list || { echo "missing u60-zram-ui-sync in installer"; exit 1; }
           tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/usr/lib/lua/luci/view/speedtest/index.htm | grep -q 'u60-speedtest-autoscale' || { echo "missing u60-speedtest-autoscale in packaged speedtest/index.htm"; exit 1; }
           tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/www/luci-static/resources/view/u60/iperf.js | grep -q 'niceYMax' || { echo "missing niceYMax in packaged iperf.js"; exit 1; }
+          tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/etc/init.d/u60-screen | grep -q 'u60-touch-rebind-guard' || { echo "missing u60-touch-rebind-guard in packaged u60-screen"; exit 1; }
+          tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/usr/bin/u60-ctl | grep -q '/bin/nice -n 10' || { echo "missing nice in packaged u60-ctl"; exit 1; }
+          tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/www/luci-static/resources/view/u60/neighbors.js | grep -q '!document.hidden' || { echo "missing !document.hidden in packaged neighbors.js"; exit 1; }
           tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/sbin/poweroff > /tmp/pkg-poweroff
           sh -n /tmp/pkg-poweroff
           grep -q 'otg_powerbank 0' /tmp/pkg-poweroff || { echo "missing otg_powerbank 0 in packaged /sbin/poweroff"; exit 1; }
