@@ -245,7 +245,7 @@ jobs:
           START=95
           STOP=10
           start() {
-              (sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true; /usr/sbin/u60-usage-ctl refresh-ui >/dev/null 2>&1 || true; sleep 15; /usr/sbin/u60-net-opt) >/dev/null 2>&1 &
+              (sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true; /usr/sbin/u60-usage-ctl refresh-ui >/dev/null 2>&1 || true; sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-usage-ctl boot-auto >/dev/null 2>&1 || true) >/dev/null 2>&1 &
           }
           NETOPT
           chmod 0755 rootfs-overlay/etc/init.d/u60-net-opt
