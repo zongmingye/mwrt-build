@@ -99,31 +99,11 @@ jobs:
 
           # 1b. Patch native-screen/src/ui_main.c (SIM Quick Confirm + STK Menu + SMS popup/batch delete + Dialpad/DTMF + Weather)
           #     and src/u60-voiced.c (local 16kHz PCM socket for USB UAC wired headset / driverless USB BT adapter)
-          #     and rootfs-overlay/sbin/poweroff (PID-namespace safe sysrq 'o' hardware poweroff so Power Off never reboots!)
+          #     Preserve upstream rootfs-overlay/sbin/poweroff (clean root PID-ns busybox poweroff -f, otg_powerbank 0, Type-C [source] guard)
           python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
           python3 - <<'PYPOFF'
           from pathlib import Path
-          for p in [Path('rootfs-overlay/sbin/poweroff'), Path('scripts/rootfs-overlay/sbin/poweroff')]:
-              if p.is_file():
-                  s = p.read_text('utf-8')
-                  if 'sysrq-trigger' not in s and 'exec /bin/busybox poweroff -f "$@"' in s:
-                      inject = (
-                          'sysw /sys/class/power_supply/usb/otg_powerbank 0\n'
-                          'killall -TERM u60-screen-ui 2>/dev/null || :\n'
-                          'sync\n'
-                          'if [ -w /proc/sysrq-trigger ]; then\n'
-                          '\t{ printf "s" > /proc/sysrq-trigger; } 2>/dev/null || :\n'
-                          '\tsleep 0.2 2>/dev/null || sleep 1\n'
-                          '\t{ printf "u" > /proc/sysrq-trigger; } 2>/dev/null || :\n'
-                          '\tsleep 0.2 2>/dev/null || sleep 1\n'
-                          '\t{ printf "o" > /proc/sysrq-trigger; } 2>/dev/null || :\n'
-                          '\tsleep 2\n'
-                          'fi\n'
-                          'exec /bin/busybox poweroff -f "$@"'
-                      )
-                      p.write_text(s.replace('exec /bin/busybox poweroff -f "$@"', inject, 1), 'utf-8')
-                      print('Patched', p)
           for p in [Path('rootfs-overlay/etc/init.d/u60-screen'), Path('scripts/rootfs-overlay/etc/init.d/u60-screen')]:
               if p.is_file():
                   s = p.read_text('utf-8')
@@ -365,6 +345,13 @@ jobs:
           grep -q "u60-wifi-lowlat-v2" rootfs-overlay/usr/sbin/u60-wifi-mgr || { echo "missing u60-wifi-lowlat-v2 in u60-wifi-mgr"; exit 1; }
           grep -q "u60-wifi-lowlat" rootfs-overlay/usr/libexec/u60-wifi-hapd.sh || { echo "missing u60-wifi-lowlat in u60-wifi-hapd.sh"; exit 1; }
           python3 ../self/tools/ci-ui-verify.py .
+          grep -q "u60_syscore_shutdown" kernel-7.3.9/qcom_gunyah_failsafe.c || { echo "missing u60_syscore_shutdown in qcom_gunyah_failsafe.c"; exit 1; }
+          grep -q "SYS_POWER_OFF" kernel-7.3.9/qcom_gunyah_failsafe.c || { echo "missing SYS_POWER_OFF handling in qcom_gunyah_failsafe.c"; exit 1; }
+          grep -q "mode-poweroff = <0x20>;" kernel-7.3.9/sdx75-zte-mu5250.dts || { echo "missing mode-poweroff = <0x20>; in sdx75-zte-mu5250.dts"; exit 1; }
+          grep -q "U60_REBOOT_MODE_POWEROFF_MAGIC" kernel-7.3.9/patches/linux-7.3.9-u60pro-core.patch || { echo "missing U60_REBOOT_MODE_POWEROFF_MAGIC in core patch"; exit 1; }
+          sh -n rootfs-overlay/sbin/poweroff
+          grep -q 'exec /bin/busybox poweroff -f' rootfs-overlay/sbin/poweroff || { echo "missing busybox poweroff -f in rootfs-overlay/sbin/poweroff"; exit 1; }
+          if grep -q 'printf "o" > /proc/sysrq-trigger' rootfs-overlay/sbin/poweroff; then echo "unexpected racy sysrq 'o' in rootfs-overlay/sbin/poweroff"; exit 1; fi
           grep -q "^CONFIG_SND_USB_AUDIO=y$" kernel-7.3.9/kernel-7.3.9-u60pro.config || { echo "missing CONFIG_SND_USB_AUDIO=y"; exit 1; }
           if grep -Eq "^CONFIG_(BT|WIREGUARD)=" kernel-7.3.9/kernel-7.3.9-u60pro.config; then echo "unexpected CONFIG_BT/WIREGUARD in kernel config"; exit 1; fi
       - name: Build (README step 3)
@@ -412,6 +399,12 @@ jobs:
           grep -q '^rootfs/usr/sbin/u60-zram-ui-sync$' /tmp/pkg.list || { echo "missing u60-zram-ui-sync in installer"; exit 1; }
           tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/usr/lib/lua/luci/view/speedtest/index.htm | grep -q 'u60-speedtest-autoscale' || { echo "missing u60-speedtest-autoscale in packaged speedtest/index.htm"; exit 1; }
           tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/www/luci-static/resources/view/u60/iperf.js | grep -q 'niceYMax' || { echo "missing niceYMax in packaged iperf.js"; exit 1; }
+          tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/sbin/poweroff > /tmp/pkg-poweroff
+          sh -n /tmp/pkg-poweroff
+          grep -q 'otg_powerbank 0' /tmp/pkg-poweroff || { echo "missing otg_powerbank 0 in packaged /sbin/poweroff"; exit 1; }
+          grep -q 'exec /bin/busybox poweroff -f' /tmp/pkg-poweroff || { echo "missing busybox poweroff -f in packaged /sbin/poweroff"; exit 1; }
+          if grep -q 'printf "o" > /proc/sysrq-trigger' /tmp/pkg-poweroff; then echo "unexpected racy sysrq 'o' in packaged /sbin/poweroff"; exit 1; fi
+          rm -f /tmp/pkg-poweroff
           grep -q '^rootfs/etc/rc.d/S95u60-net-opt$' /tmp/pkg.list || { echo "missing S95u60-net-opt in installer"; exit 1; }
           grep -q '^rootfs/etc/rc.d/K10u60-net-opt$' /tmp/pkg.list || { echo "missing K10u60-net-opt in installer"; exit 1; }
           grep -q '^rootfs/etc/rc.d/S94u60-weather$' /tmp/pkg.list || { echo "missing S94u60-weather in installer"; exit 1; }

@@ -2408,8 +2408,22 @@ s = s.replace(main_anchor, main_anchor + """    if (!getenv("TZ") || !*getenv("T
 """, 1)
 
 # 8. Poll STK Unix socket in main loop + wake screen on incoming STK prompt + auto-expire SMS popup
-poll_anchor = "        struct pollfd pfds[6];\n        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1;"
-assert poll_anchor in s, "missing pollfd anchor"
+poll_anchor_v2 = "        struct pollfd pfds[7];\n        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1, idx_lan = -1;"
+poll_anchor_v1 = "        struct pollfd pfds[6];\n        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1;"
+if poll_anchor_v2 in s:
+    poll_anchor = poll_anchor_v2
+    poll_decl = (
+        "        struct pollfd pfds[8];\n"
+        "        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1, idx_lan = -1, idx_stk = -1;"
+    )
+elif poll_anchor_v1 in s:
+    poll_anchor = poll_anchor_v1
+    poll_decl = (
+        "        struct pollfd pfds[7];\n"
+        "        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1, idx_stk = -1;"
+    )
+else:
+    raise AssertionError("missing pollfd anchor")
 s = s.replace(poll_anchor, """        stk_try_connect();
         int stk_ev = stk_poll_read(&nv, now);
         if (stk_ev == 2) {
@@ -2456,8 +2470,7 @@ s = s.replace(poll_anchor, """        stk_try_connect();
             dirty = 1;
         }
 
-        struct pollfd pfds[7];
-        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1, idx_stk = -1;
+""" + poll_decl + """
         if (g_stk_fd >= 0) { idx_stk = nfds; pfds[nfds].fd = g_stk_fd; pfds[nfds].events = POLLIN; nfds++; }""", 1)
 
 after_poll_anchor = "        if (pr > 0 && idx_wp >= 0 && (pfds[idx_wp].revents & POLLIN)) {"

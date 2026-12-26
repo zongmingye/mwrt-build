@@ -79,15 +79,24 @@ if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_WIREGUARD="; then
 else
     ok "Zero CONFIG_WIREGUARD bloat in kernel"
 fi
-if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_MAGIC_SYSRQ=y$" && [ "$(cat /proc/sys/kernel/sysrq 2>/dev/null)" != "0" ]; then
-    ok "Magic SysRq enabled for PID-ns safe poweroff"
+MODE_POFF=$(od -An -tx1 /proc/device-tree/reboot-mode/mode-poweroff 2>/dev/null | tr -d ' \n')
+if [ "$MODE_POFF" = "00000020" ]; then
+    ok "DTB reboot-mode/mode-poweroff=0x20 present"
 else
-    fail "Magic SysRq disabled"
+    fail "DTB reboot-mode/mode-poweroff missing or wrong (got '${MODE_POFF:-none}', expected 00000020)"
 fi
-if sh -n /sbin/poweroff 2>/dev/null && grep -q "sysrq-trigger" /sbin/poweroff && grep -q 'printf "o"' /sbin/poweroff; then
-    ok "/sbin/poweroff has PID-ns safe sysrq 'o' hardware poweroff"
+if grep -q "u60_syscore_shutdown" /proc/kallsyms 2>/dev/null; then
+    ok "Kernel u60_syscore_shutdown active (EL2 Gunyah WDT disarmed on poweroff)"
 else
-    fail "/sbin/poweroff missing sysrq 'o' fix (may reboot instead of poweroff!)"
+    fail "Kernel missing u60_syscore_shutdown (poweroff may be rebooted by EL2 WDT!)"
+fi
+if sh -n /sbin/poweroff 2>/dev/null && \
+   grep -q 'exec /bin/busybox poweroff -f' /sbin/poweroff && \
+   grep -q 'otg_powerbank 0' /sbin/poweroff && \
+   ! grep -q 'printf "o" > /proc/sysrq-trigger' /sbin/poweroff; then
+    ok "/sbin/poweroff uses clean synchronous busybox poweroff -f (+ otg_powerbank 0, no racy sysrq 'o')"
+else
+    fail "/sbin/poweroff invalid or still contains racy sysrq 'o' trigger"
 fi
 DMESG_ERR=$(dmesg 2>/dev/null | grep -E "Kernel panic|[^a-zA-Z]Oops:|BUG:|Call Trace:" | head -n 1 || true)
 if [ -z "$DMESG_ERR" ]; then
