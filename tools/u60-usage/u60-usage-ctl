@@ -52,31 +52,6 @@ function cur_ym() {
 	return out;
 }
 
-function get_local_voice_stats() {
-	let ym = cur_ym();
-	let out_min = 0;
-	let out_calls = 0;
-	let raw = sh_out('u60-ctl voice-status 2>/dev/null');
-	if (!raw) return { ym: ym, out_min: 0, out_calls: 0 };
-	try {
-		let j = json(raw);
-		if (j && type(j.history) == 'array') {
-			for (let h in j.history) {
-				if (type(h) != 'object') continue;
-				if (('' + (h.dir ?? '')) != 'out') continue;
-				let tm = '' + (h.time ?? '');
-				if (ym != '' && substr(tm, 0, 7) != ym) continue;
-				let dur = int(num(h.duration_sec, 0));
-				if (dur > 0) {
-					out_min += int((dur + 59) / 60);
-					out_calls += 1;
-				}
-			}
-		}
-	} catch (e) {}
-	return { ym: ym, out_min: out_min, out_calls: out_calls };
-}
-
 function pid_alive(pid) {
 	if (!pid || pid <= 0) return false;
 	return fs.access('/proc/' + pid, 'r') == true;
@@ -100,6 +75,31 @@ function sh_out(cmd) {
 	let d = p.read('all') ?? '';
 	p.close();
 	return d;
+}
+
+function get_local_voice_stats() {
+	let ym = cur_ym();
+	let out_min = 0;
+	let out_calls = 0;
+	let raw = sh_out('u60-ctl voice-status 2>/dev/null');
+	if (!raw) return { ym: ym, out_min: 0, out_calls: 0 };
+	try {
+		let j = json(raw);
+		if (j && type(j.history) == 'array') {
+			for (let h in j.history) {
+				if (type(h) != 'object') continue;
+				if (('' + (h.dir ?? '')) != 'out') continue;
+				let tm = '' + (h.time ?? '');
+				if (ym != '' && substr(tm, 0, 7) != ym) continue;
+				let dur = int(num(h.duration_sec, 0));
+				if (dur > 0) {
+					out_min += int((dur + 59) / 60);
+					out_calls += 1;
+				}
+			}
+		}
+	} catch (e) {}
+	return { ym: ym, out_min: out_min, out_calls: out_calls };
 }
 
 function read_json(path, defval) {
