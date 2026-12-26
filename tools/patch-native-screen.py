@@ -23,7 +23,7 @@ s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h
 # 1b. Add SUB_WEATHER, SUB_STK & SUB_DIALER enum values
 m_sub = re.search(r"(SUB_LATENCY\s*=\s*22,[\s\S]*?)(\n\};)", s)
 assert m_sub, "missing SUB_LATENCY enum block"
-s = s[:m_sub.start(2)] + "\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
+s = s[:m_sub.start(2)] + "\n    SUB_CELLOPT    = 96,\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
 
 # 2. Add new ACT_* enum values (resilient to new upstream ACT_* items)
 m_act = re.search(r"(ACT_CHPROBE_SELECT_CH,[\s\S]*?)(\n\};)", s)
@@ -54,7 +54,11 @@ s = s[:m_act.start(2)] + """
     ACT_WEATHER_REFRESH,
     ACT_WEATHER_CITY_TOGGLE,
     ACT_WEATHER_PROV_SEL,
-    ACT_WEATHER_CITY_SET,""" + s[m_act.start(2):]
+    ACT_WEATHER_CITY_SET,
+    ACT_CELLOPT_RUN,
+    ACT_CELLOPT_UNLOCK,
+    ACT_CELLOPT_LOCK_IDX,
+    ACT_CELLOPT_REFRESH,""" + s[m_act.start(2):]
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
 nav_anchor = "    char     toast[96];\n    uint32_t toast_until;\n} ui_nav_t;"
@@ -198,6 +202,55 @@ static int        g_wx_pick_city = 0;
 static int        g_wx_pick_prov = -1;
 
 typedef struct {
+    char type[12];
+    char label[48];
+    char band[24];
+    int  bw;
+    char rsrp[12];
+    char sinr[12];
+    char dl[12];
+    char ping[12];
+    char score[12];
+    char status[16];
+    int  selected;
+    int  pci;
+    int  arfcn;
+} cellopt_cand_t;
+
+typedef struct {
+    int  ok;
+    int  optimizing;
+    char mode[16];
+    char city[48];
+    char ext_node[36];
+    char ext_dl[16];
+    char ext_peak[16];
+    char live_rat[16];
+    char live_band[32];
+    int  live_bw;
+    int  live_pci;
+    int  live_arfcn;
+    char live_rsrp[12];
+    char live_sinr[12];
+    int  locked_pci;
+    char rec_label[48];
+    int  rec_pci;
+    int  rec_arfcn;
+    char rec_band[32];
+    int  rec_bw;
+    char rec_dl[16];
+    char rec_ping[16];
+    char rec_score[16];
+    char reason[96];
+    char updated[16];
+    int  cand_cnt;
+    cellopt_cand_t cands[6];
+} cellopt_state_t;
+
+static cellopt_state_t g_co;
+static time_t          g_co_loaded_at = 0;
+
+typedef struct {
     const char *prov;
     int         cnt;
     const char *cities[12];
@@ -296,6 +349,92 @@ static void wx_load_state(int force)
             if (f[4]) snprintf(g_wx.days[idx].tmax, sizeof(g_wx.days[idx].tmax), "%s", f[4]);
             if (f[5]) snprintf(g_wx.days[idx].hum,  sizeof(g_wx.days[idx].hum),  "%s", f[5]);
             if (idx + 1 > g_wx.day_cnt) g_wx.day_cnt = idx + 1;
+        }
+    }
+    fclose(fp);
+}
+
+static void cellopt_ctl_async(const char *arg1, const char *arg2)
+{
+    if (!arg1 || !*arg1) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (arg2 && *arg2)
+            execl("/usr/sbin/u60-cell-opt", "u60-cell-opt", arg1, arg2, (char *)NULL);
+        else
+            execl("/usr/sbin/u60-cell-opt", "u60-cell-opt", arg1, (char *)NULL);
+        _exit(1);
+    }
+}
+
+static void cellopt_load_state(int force)
+{
+    time_t now = time(NULL);
+    if (!force && g_co_loaded_at && (now - g_co_loaded_at) < 2) return;
+    g_co_loaded_at = now;
+    memset(&g_co, 0, sizeof(g_co));
+    snprintf(g_co.mode, sizeof(g_co.mode), "auto");
+    FILE *fp = fopen("/tmp/u60-cell-opt.ui", "r");
+    if (!fp) return;
+    char line[320];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\\n' || line[l - 1] == '\\r')) line[--l] = '\\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\\0';
+        const char *k = line;
+        const char *v = eq + 1;
+        if (!strcmp(k, "ok"))              g_co.ok = atoi(v);
+        else if (!strcmp(k, "optimizing")) g_co.optimizing = atoi(v);
+        else if (!strcmp(k, "mode"))       snprintf(g_co.mode, sizeof(g_co.mode), "%s", v);
+        else if (!strcmp(k, "city"))       snprintf(g_co.city, sizeof(g_co.city), "%s", v);
+        else if (!strcmp(k, "ext_node"))   snprintf(g_co.ext_node, sizeof(g_co.ext_node), "%s", v);
+        else if (!strcmp(k, "ext_dl"))     snprintf(g_co.ext_dl, sizeof(g_co.ext_dl), "%s", v);
+        else if (!strcmp(k, "ext_peak"))   snprintf(g_co.ext_peak, sizeof(g_co.ext_peak), "%s", v);
+        else if (!strcmp(k, "live_rat"))   snprintf(g_co.live_rat, sizeof(g_co.live_rat), "%s", v);
+        else if (!strcmp(k, "live_band"))  snprintf(g_co.live_band, sizeof(g_co.live_band), "%s", v);
+        else if (!strcmp(k, "live_bw"))    g_co.live_bw = atoi(v);
+        else if (!strcmp(k, "live_pci"))   g_co.live_pci = atoi(v);
+        else if (!strcmp(k, "live_arfcn")) g_co.live_arfcn = atoi(v);
+        else if (!strcmp(k, "live_rsrp"))  snprintf(g_co.live_rsrp, sizeof(g_co.live_rsrp), "%s", v);
+        else if (!strcmp(k, "live_sinr"))  snprintf(g_co.live_sinr, sizeof(g_co.live_sinr), "%s", v);
+        else if (!strcmp(k, "locked_pci")) g_co.locked_pci = atoi(v);
+        else if (!strcmp(k, "rec_label"))  snprintf(g_co.rec_label, sizeof(g_co.rec_label), "%s", v);
+        else if (!strcmp(k, "rec_pci"))    g_co.rec_pci = atoi(v);
+        else if (!strcmp(k, "rec_arfcn"))  g_co.rec_arfcn = atoi(v);
+        else if (!strcmp(k, "rec_band"))   snprintf(g_co.rec_band, sizeof(g_co.rec_band), "%s", v);
+        else if (!strcmp(k, "rec_bw"))     g_co.rec_bw = atoi(v);
+        else if (!strcmp(k, "rec_dl"))     snprintf(g_co.rec_dl, sizeof(g_co.rec_dl), "%s", v);
+        else if (!strcmp(k, "rec_ping"))   snprintf(g_co.rec_ping, sizeof(g_co.rec_ping), "%s", v);
+        else if (!strcmp(k, "rec_score"))  snprintf(g_co.rec_score, sizeof(g_co.rec_score), "%s", v);
+        else if (!strcmp(k, "reason"))     snprintf(g_co.reason, sizeof(g_co.reason), "%s", v);
+        else if (!strcmp(k, "updated"))    snprintf(g_co.updated, sizeof(g_co.updated), "%s", v);
+        else if (k[0] == 'c' && k[1] >= '0' && k[1] <= '5' && k[2] == '\\0') {
+            int idx = k[1] - '0';
+            char copy[300];
+            snprintf(copy, sizeof(copy), "%s", v);
+            char *p = copy;
+            char *f[13] = {0};
+            for (int fi = 0; fi < 13 && p; fi++) {
+                f[fi] = p;
+                char *bar = strchr(p, '|');
+                if (bar) { *bar = '\\0'; p = bar + 1; } else { p = NULL; }
+            }
+            if (f[0])  snprintf(g_co.cands[idx].type,   sizeof(g_co.cands[idx].type),   "%s", f[0]);
+            if (f[1])  snprintf(g_co.cands[idx].label,  sizeof(g_co.cands[idx].label),  "%s", f[1]);
+            if (f[2])  snprintf(g_co.cands[idx].band,   sizeof(g_co.cands[idx].band),   "%s", f[2]);
+            if (f[3])  g_co.cands[idx].bw = atoi(f[3]);
+            if (f[4])  snprintf(g_co.cands[idx].rsrp,   sizeof(g_co.cands[idx].rsrp),   "%s", f[4]);
+            if (f[5])  snprintf(g_co.cands[idx].sinr,   sizeof(g_co.cands[idx].sinr),   "%s", f[5]);
+            if (f[6])  snprintf(g_co.cands[idx].dl,     sizeof(g_co.cands[idx].dl),     "%s", f[6]);
+            if (f[7])  snprintf(g_co.cands[idx].ping,   sizeof(g_co.cands[idx].ping),   "%s", f[7]);
+            if (f[8])  snprintf(g_co.cands[idx].score,  sizeof(g_co.cands[idx].score),  "%s", f[8]);
+            if (f[9])  snprintf(g_co.cands[idx].status, sizeof(g_co.cands[idx].status), "%s", f[9]);
+            if (f[10]) g_co.cands[idx].selected = atoi(f[10]);
+            if (f[11]) g_co.cands[idx].pci = atoi(f[11]);
+            if (f[12]) g_co.cands[idx].arfcn = atoi(f[12]);
+            if (idx + 1 > g_co.cand_cnt) g_co.cand_cnt = idx + 1;
         }
     }
     fclose(fp);
@@ -772,6 +911,146 @@ static int draw_sub_weather(gfx_ctx_t *g, const gfx_theme_t *th)
     return y;
 }
 
+static int draw_sub_cellopt(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
+{
+    (void)s;
+    cellopt_load_state(0);
+    int y = 70;
+    int is_locked = !strcmp(g_co.mode, "locked");
+    int is_opt = g_co.optimizing;
+
+    /* Card 1: Location + Recommended Cell + External Speedtest Reference (h=132) */
+    gfx_glass_card(g, 10, y, 300, 132, 16, is_locked || is_opt);
+    {
+        uint32_t bcol = is_opt ? RGB(217, 119, 6) : (is_locked ? RGB(22, 163, 74) : RGB(37, 99, 235));
+        const char *btxt = is_opt ? "寻优测速中" : (is_locked ? "已择优锁定" : "自动监测中");
+        gfx_round_rect(g, 20, y + 11, 86, 24, 12, bcol, 235, RGB(255, 255, 255), 50);
+        gfx_text_vcenter(g, FONT_UI, 11, 63, y + 23, btxt, RGB(255, 255, 255), 255, ALIGN_CENTER);
+
+        char loc[64], loc_fit[64];
+        snprintf(loc, sizeof(loc), "位置: %s", g_co.city[0] ? g_co.city : "定位中...");
+        utf8_fit_px(loc_fit, sizeof(loc_fit), loc, FONT_UI, 12, 184);
+        gfx_text_vcenter(g, FONT_UI, 12, 298, y + 23, loc_fit, RGB(253, 224, 71), 255, ALIGN_RIGHT);
+    }
+
+    {
+        char rec[64], rec_fit[64];
+        if (g_co.rec_label[0])
+            snprintf(rec, sizeof(rec), "推荐: %s", g_co.rec_label);
+        else
+            snprintf(rec, sizeof(rec), "尚未执行小区测速");
+        utf8_fit_px(rec_fit, sizeof(rec_fit), rec, FONT_UI, 13, 194);
+        gfx_text_vcenter(g, FONT_UI, 13, 20, y + 58, rec_fit, th->txt_main, 255, ALIGN_LEFT);
+
+        char sp[24];
+        if (g_co.rec_dl[0])
+            snprintf(sp, sizeof(sp), "%sM", g_co.rec_dl);
+        else
+            snprintf(sp, sizeof(sp), "--");
+        gfx_text_vcenter(g, FONT_UI, 20, 298, y + 58, sp,
+                         g_co.rec_dl[0] ? RGB(52, 211, 153) : th->txt_muted, 255, ALIGN_RIGHT);
+    }
+
+    {
+        char rf[96], rf_fit[96];
+        snprintf(rf, sizeof(rf), "%s · %s (%dM) · RSRP %s · SINR %s",
+                 g_co.live_rat[0] ? g_co.live_rat : "5G",
+                 g_co.live_band[0] ? g_co.live_band : "-",
+                 g_co.live_bw,
+                 g_co.live_rsrp[0] ? g_co.live_rsrp : "-",
+                 g_co.live_sinr[0] ? g_co.live_sinr : "-");
+        utf8_fit_px(rf_fit, sizeof(rf_fit), rf, FONT_UI, 11, 278);
+        gfx_text_vcenter(g, FONT_UI, 11, 20, y + 86, rf_fit, RGB(125, 211, 252), 245, ALIGN_LEFT);
+    }
+
+    {
+        char ext[96], ext_fit[96];
+        if (g_co.ext_dl[0])
+            snprintf(ext, sizeof(ext), "外网测速: %s %sM (峰%sM)",
+                     g_co.ext_node[0] ? g_co.ext_node : "cnspeed",
+                     g_co.ext_dl, g_co.ext_peak[0] ? g_co.ext_peak : g_co.ext_dl);
+        else if (g_co.updated[0])
+            snprintf(ext, sizeof(ext), "更新 %s · 移动自动解锁已开启", g_co.updated);
+        else
+            snprintf(ext, sizeof(ext), "结合位置与测速择优 · 移动自动解锁");
+        utf8_fit_px(ext_fit, sizeof(ext_fit), ext, FONT_UI, 11, 278);
+        gfx_text_vcenter(g, FONT_UI, 11, 20, y + 110, ext_fit, th->txt_sub, 235, ALIGN_LEFT);
+    }
+    y += 140;
+
+    /* Action Row (h=40) */
+    gfx_round_rect(g, 10, y, 146, 40, 12,
+                   is_opt ? RGB(71, 85, 105) : th->accent,
+                   235, RGB(255, 255, 255), 55);
+    gfx_text_vcenter(g, FONT_UI, 13, 83, y + 20,
+                     is_opt ? "正在测速..." : "一键择优测速",
+                     RGB(255, 255, 255), 255, ALIGN_CENTER);
+    if (!is_opt) gfx_hit_add(g, 10, y, 146, 40, ACT_CELLOPT_RUN, 0);
+
+    if (is_locked) {
+        gfx_round_rect(g, 164, y, 146, 40, 12, RGB(220, 38, 38), 230, RGB(255, 255, 255), 50);
+        gfx_text_vcenter(g, FONT_UI, 13, 237, y + 20, "取消锁定", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 164, y, 146, 40, ACT_CELLOPT_UNLOCK, 0);
+    } else {
+        gfx_round_rect(g, 164, y, 146, 40, 12, RGB(51, 65, 85), 230, th->txt_sub, 85);
+        gfx_text_vcenter(g, FONT_UI, 13, 237, y + 20, "刷新状态", th->txt_main, 255, ALIGN_CENTER);
+        gfx_hit_add(g, 164, y, 146, 40, ACT_CELLOPT_REFRESH, 0);
+    }
+    y += 48;
+
+    /* Card 2: Candidate Speedtest Results & Recommended Cell List */
+    int cnt = g_co.cand_cnt;
+    if (cnt > 6) cnt = 6;
+    int card_h = cnt > 0 ? (34 + cnt * 56) : 84;
+    gfx_glass_card(g, 10, y, 300, card_h, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 20, y + 17, "小区测速结果与推荐 (点击可切换)", th->txt_sub, 240, ALIGN_LEFT);
+
+    if (cnt <= 0) {
+        gfx_text_vcenter(g, FONT_UI, 12, 160, y + 54,
+                         "点击「一键择优测速」评估附近 5G 小区",
+                         th->txt_muted, 235, ALIGN_CENTER);
+    } else {
+        for (int i = 0; i < cnt; i++) {
+            const cellopt_cand_t *c = &g_co.cands[i];
+            int ry = y + 32 + i * 56;
+            if (i > 0)
+                gfx_fill_rect(g, 20, ry, 280, 1, RGB(255, 255, 255), 22);
+
+            int ok = !strcmp(c->status, "ok");
+            char l1[64], l1_fit[64];
+            snprintf(l1, sizeof(l1), "%s%s", c->selected ? "★ " : "", c->label[0] ? c->label : "5G 小区");
+            utf8_fit_px(l1_fit, sizeof(l1_fit), l1, FONT_UI, 12, 198);
+            gfx_text_vcenter(g, FONT_UI, 12, 20, ry + 19, l1_fit,
+                             c->selected ? RGB(74, 222, 128) : th->txt_main, 255, ALIGN_LEFT);
+
+            if (ok) {
+                char r1[24];
+                snprintf(r1, sizeof(r1), "%s Mbps", c->dl[0] ? c->dl : "0");
+                gfx_text_vcenter(g, FONT_UI, 13, 298, ry + 19, r1,
+                                 c->selected ? RGB(52, 211, 153) : th->txt_main, 255, ALIGN_RIGHT);
+            } else {
+                gfx_text_vcenter(g, FONT_UI, 11, 298, ry + 19, "无法驻留", th->txt_muted, 225, ALIGN_RIGHT);
+            }
+
+            char l2[80], l2_fit[80];
+            snprintf(l2, sizeof(l2), "%s · %dM · %s/%s",
+                     c->band[0] ? c->band : "-", c->bw,
+                     c->rsrp[0] ? c->rsrp : "-", c->sinr[0] ? c->sinr : "-");
+            utf8_fit_px(l2_fit, sizeof(l2_fit), l2, FONT_UI, 10, 184);
+            gfx_text_vcenter(g, FONT_UI, 10, 20, ry + 40, l2_fit, th->txt_sub, 225, ALIGN_LEFT);
+
+            if (ok) {
+                char r2[36];
+                snprintf(r2, sizeof(r2), "Ping %sms · 分%s", c->ping[0] ? c->ping : "-", c->score[0] ? c->score : "-");
+                gfx_text_vcenter(g, FONT_UI, 10, 298, ry + 40, r2, RGB(125, 211, 252), 235, ALIGN_RIGHT);
+                if (!is_opt)
+                    gfx_hit_add(g, 10, ry, 300, 56, ACT_CELLOPT_LOCK_IDX, i);
+            }
+        }
+    }
+    return y + card_h + 12;
+}
+
 static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
 {
     int y = 70;
@@ -1176,6 +1455,29 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
             }
         }
         break;
+    case ACT_CELLOPT_RUN:
+        cellopt_ctl_async("optimize", "--force");
+        g_co_loaded_at = 0;
+        show_toast(nv, "正在寻优测速 (约 60 秒)...", now_ms);
+        break;
+    case ACT_CELLOPT_UNLOCK:
+        cellopt_ctl_async("unlock", "小屏手动取消锁定");
+        g_co_loaded_at = 0;
+        show_toast(nv, "已取消 5G 小区锁定", now_ms);
+        break;
+    case ACT_CELLOPT_REFRESH:
+        cellopt_ctl_async("refresh-ui", NULL);
+        g_co_loaded_at = 0;
+        show_toast(nv, "正在刷新小区状态...", now_ms);
+        break;
+    case ACT_CELLOPT_LOCK_IDX: {
+        char idxbuf[12];
+        snprintf(idxbuf, sizeof(idxbuf), "%d", param);
+        cellopt_ctl_async("lock-idx", idxbuf);
+        g_co_loaded_at = 0;
+        show_toast(nv, "正在切换目标小区...", now_ms);
+        break;
+    }
     case ACT_CLOSE_MODAL:""", 1)
 
 # 6b. Add Dialpad shortcut card at top of SUB_VOICE_LOG
@@ -1281,11 +1583,11 @@ s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
 
 title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
 assert title_anchor in s, "missing SUB_BARK title anchor"
-s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
+s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_CELLOPT:   title = "智能择优锁小区"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
 
 disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;"
 assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
-s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_CELLOPT:    end_y = draw_sub_cellopt(g, s, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
 
 # 6c2. Add Cards 5/6/7 in draw_sub_tools(): SIM 卡应用 (STK), 天气预报, OpenClash 代理
 tools_end_anchor = """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN_SUB, SUB_VOICE_LOG);
@@ -1321,13 +1623,36 @@ s = s.replace(tools_end_anchor, """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN
     }
     gfx_chevron_right(g, 293.0f, 589.0f, 3.6f, th->txt_muted, 210);
     gfx_hit_add(g, 10, 552, 300, 74, ACT_OPEN_SUB, SUB_WEATHER);
-    return 634;""", 1)
 
-# 6c3. Auto-refresh Weather when opening its subpage
+    /* Card 7: Smart 5G Cell Optimizer (y=634, h=74) */
+    cellopt_load_state(0);
+    gfx_glass_card(g, 10, 634, 300, 74, 16, !strcmp(g_co.mode, "locked"));
+    gfx_round_rect(g, 22, 655, 32, 32, 8, RGB(16, 185, 129), 225, RGB(255, 255, 255), 40);
+    gfx_text_vcenter(g, FONT_UI, 12, 38, 671, "5G", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    gfx_text_vcenter(g, FONT_UI, 14, 64, 662, "智能择优锁小区", th->txt_main, 255, ALIGN_LEFT);
+    {
+        char csub[80], cfit[80];
+        if (!strcmp(g_co.mode, "locked") && g_co.locked_pci > 0)
+            snprintf(csub, sizeof(csub), "已锁 PCI %d · %sM · %s",
+                     g_co.locked_pci, g_co.rec_dl[0] ? g_co.rec_dl : "--", g_co.city[0] ? g_co.city : "");
+        else if (g_co.optimizing)
+            snprintf(csub, sizeof(csub), "正在后台寻优测速中...");
+        else
+            snprintf(csub, sizeof(csub), "按位置测速推荐 · 移动自动解锁");
+        utf8_fit_px(cfit, sizeof(cfit), csub, FONT_UI, 12, 220);
+        gfx_text_vcenter(g, FONT_UI, 12, 64, 684, cfit,
+                         !strcmp(g_co.mode, "locked") ? RGB(74, 222, 128) : th->txt_sub, 240, ALIGN_LEFT);
+    }
+    gfx_chevron_right(g, 293.0f, 671.0f, 3.6f, th->txt_muted, 210);
+    gfx_hit_add(g, 10, 634, 300, 74, ACT_OPEN_SUB, SUB_CELLOPT);
+    return 716;""", 1)
+
+# 6c3. Auto-refresh Weather & CellOpt when opening their subpages
 open_sub_anchor = "        if (param == SUB_SMS || param == SUB_TOOLS) state_request_sms_refresh();"
 assert open_sub_anchor in s, "missing ACT_OPEN_SUB anchor"
 s = s.replace(open_sub_anchor, open_sub_anchor + """
-        if (param == SUB_WEATHER) { g_wx_pick_city = 0; if (!g_wx.ok) wx_ctl_async("refresh", NULL); }""", 1)
+        if (param == SUB_WEATHER) { g_wx_pick_city = 0; if (!g_wx.ok) wx_ctl_async("refresh", NULL); }
+        if (param == SUB_CELLOPT) { g_co_loaded_at = 0; cellopt_ctl_async("refresh-ui", NULL); }""", 1)
 
 # 6d. Enhance draw_call_modal: add In-Call DTMF keypad + green Answer button + USB headset status
 call_start_anchor = "    gfx_glass_card(g, 16, 74, 288, 330, 24, 1);"
