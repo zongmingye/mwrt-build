@@ -179,7 +179,7 @@ jobs:
           ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/S93u60-usb-headset
           ln -snf ../init.d/u60-usb-headset rootfs-overlay/etc/rc.d/K10u60-usb-headset
 
-          # 1d. Install u60-iperf LAN speedtest + u60-pcap (tcpdump-full LuCI) + u60-weather-ctl + u60-nfc-ctl
+          # 1d. Install u60-iperf LAN speedtest + u60-pcap (tcpdump-full LuCI) + u60-weather-ctl + u60-usage-ctl + u60-cell-opt
           mkdir -p rootfs-overlay/usr/sbin rootfs-overlay/usr/libexec/rpcd \
                    rootfs-overlay/usr/share/luci/menu.d rootfs-overlay/usr/share/rpcd/acl.d \
                    rootfs-overlay/www/luci-static/resources/view/u60 rootfs-overlay/www/cgi-bin
@@ -347,9 +347,11 @@ jobs:
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
           # Verify all custom features are present & zero Bluetooth/OpenClash/WireGuard bloat leaked
-          for sym in SUB_USAGE SUB_CELLOPT SUB_WEATHER SUB_STK SUB_DIALER ACT_USAGE_QUERY ACT_CELLOPT_RUN ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+          for sym in SUB_USAGE SUB_CELLOPT SUB_WEATHER SUB_STK SUB_DIALER ACT_USAGE_QUERY usage_draw_3col ACT_CELLOPT_RUN ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_SMS_REPLY_OPEN ACT_SMS_REPLY_SEND ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
           done
+          grep -q "boot-auto" ../self/tools/u60-usage/u60-usage-ctl || { echo "missing boot-auto in u60-usage-ctl"; exit 1; }
+          grep -q "boot-auto" rootfs-overlay/etc/init.d/u60-net-opt || { echo "missing boot-auto in u60-net-opt init"; exit 1; }
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
           grep -q "MENU_SEL" ../self/tools/u60-stk-cat.c || { echo "missing MENU_SEL IPC in u60-stk-cat.c"; exit 1; }
           grep -q "^CONFIG_SND_USB_AUDIO=y$" kernel-7.3.9/kernel-7.3.9-u60pro.config || { echo "missing CONFIG_SND_USB_AUDIO=y"; exit 1; }
