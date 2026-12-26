@@ -39,14 +39,21 @@ function now_ts() {
 
 function fmt_hm(ts) {
 	if (!ts) return '';
-	let p = fs.popen(sprintf("date -d '@%d' '+%%H:%%M' 2>/dev/null || date '+%%H:%%M'", ts), 'r');
+	let p = fs.popen(sprintf("TZ=\"${TZ:-$(cat /etc/TZ 2>/dev/null || echo CST-8)}\" date -d '@%d' '+%%H:%%M' 2>/dev/null || TZ=\"${TZ:-$(cat /etc/TZ 2>/dev/null || echo CST-8)}\" date '+%%H:%%M'", ts), 'r');
 	let out = p ? trim(p.read('all') ?? '') : '';
 	if (p) p.close();
 	return out;
 }
 
 function cur_ym() {
-	let p = fs.popen("date '+%Y-%m' 2>/dev/null", 'r');
+	let p = fs.popen("TZ=\"${TZ:-$(cat /etc/TZ 2>/dev/null || echo CST-8)}\" date '+%Y-%m' 2>/dev/null", 'r');
+	let out = p ? trim(p.read('all') ?? '') : '';
+	if (p) p.close();
+	return out;
+}
+
+function cur_ymd() {
+	let p = fs.popen("TZ=\"${TZ:-$(cat /etc/TZ 2>/dev/null || echo CST-8)}\" date '+%Y-%m-%d' 2>/dev/null", 'r');
 	let out = p ? trim(p.read('all') ?? '') : '';
 	if (p) p.close();
 	return out;
@@ -407,6 +414,7 @@ function load_state() {
 			voice_plan_min: 0,
 			voice_plan_month: '',
 			voice_used_offset: 0,
+			last_auto_date: '',
 			gen_used_mb: -1,
 			gen_rem_mb: -1,
 			dir_used_mb: -1,
@@ -417,6 +425,7 @@ function load_state() {
 	if (s.voice_plan_min == null) s.voice_plan_min = 0;
 	if (s.voice_plan_month == null) s.voice_plan_month = '';
 	if (s.voice_used_offset == null) s.voice_used_offset = 0;
+	if (s.last_auto_date == null) s.last_auto_date = '';
 	return s;
 }
 
@@ -430,6 +439,7 @@ function export_ui(st, querying, snap_opt) {
 	let local_month = (snap && snap.month_bytes != null) ? fmt_bytes_short(snap.month_bytes) : '-';
 
 	let voice_src = 'none';
+	let voice_total_str = '';
 	let voice_used_str = '';
 	let voice_rem_str = '';
 	let v_pct = -1;
@@ -439,6 +449,10 @@ function export_ui(st, querying, snap_opt) {
 		voice_src = 'sms';
 		voice_used_str = (st.voice_used >= 0 ? sprintf('%d', int(st.voice_used)) : '');
 		voice_rem_str = (st.voice_rem >= 0 ? sprintf('%d', int(st.voice_rem)) : '');
+		if (st.voice_used >= 0 && st.voice_rem >= 0)
+			voice_total_str = sprintf('%d', int(st.voice_used + st.voice_rem));
+		else if (st.voice_rem >= 0)
+			voice_total_str = sprintf('%d', int(st.voice_rem));
 		v_pct = calc_rem_pct(st.voice_used, st.voice_rem);
 		voice_note = (lv.out_calls > 0) ? sprintf('本机本月主叫 %d 分钟 (%d 通)', lv.out_min, lv.out_calls) : '';
 	} else if (num(st.voice_plan_min, 0) > 0) {
@@ -447,6 +461,7 @@ function export_ui(st, querying, snap_opt) {
 		let tot = int(num(st.voice_plan_min, 0));
 		let u = base_used + lv.out_min;
 		let r = (tot > u) ? (tot - u) : 0;
+		voice_total_str = sprintf('%d', tot);
 		voice_used_str = sprintf('%d', u);
 		voice_rem_str = sprintf('%d', r);
 		v_pct = calc_rem_pct(u, r);
@@ -457,7 +472,9 @@ function export_ui(st, querying, snap_opt) {
 	}
 
 	let g_pct = calc_rem_pct(st.gen_used_mb, st.gen_rem_mb);
+	let gen_total_str = (st.gen_used_mb >= 0 && st.gen_rem_mb >= 0) ? fmt_mb(st.gen_used_mb + st.gen_rem_mb) : (st.gen_rem_mb >= 0 ? fmt_mb(st.gen_rem_mb) : '');
 	let dir_has = (st.dir_used_mb >= 0 || st.dir_rem_mb >= 0) ? 1 : 0;
+	let dir_total_str = (st.dir_used_mb >= 0 && st.dir_rem_mb >= 0) ? fmt_mb(st.dir_used_mb + st.dir_rem_mb) : (st.dir_rem_mb >= 0 ? fmt_mb(st.dir_rem_mb) : '');
 	let d_pct = dir_has ? calc_rem_pct(st.dir_used_mb, st.dir_rem_mb) : -1;
 
 	let lines = [
@@ -466,8 +483,10 @@ function export_ui(st, querying, snap_opt) {
 		'carrier=' + cname,
 		'dest=' + (st.dest && st.dest != '' ? st.dest : c.dest),
 		'updated=' + fmt_hm(num(st.updated_ts, 0)),
+		'last_auto_date=' + (st.last_auto_date ?? ''),
 		'fee_bal=' + (st.fee_bal ?? ''),
 		'fee_used=' + (st.fee_used ?? ''),
+		'voice_total=' + voice_total_str,
 		'voice_used=' + voice_used_str,
 		'voice_rem=' + voice_rem_str,
 		'voice_pct=' + sprintf('%d', v_pct),
@@ -475,10 +494,12 @@ function export_ui(st, querying, snap_opt) {
 		'voice_note=' + replace(voice_note, /[\r\n=]/g, ' '),
 		'local_voice_min=' + sprintf('%d', lv.out_min),
 		'local_voice_calls=' + sprintf('%d', lv.out_calls),
+		'gen_total=' + gen_total_str,
 		'gen_used=' + fmt_mb(st.gen_used_mb),
 		'gen_rem=' + fmt_mb(st.gen_rem_mb),
 		'gen_pct=' + sprintf('%d', g_pct),
 		'dir_has=' + sprintf('%d', dir_has),
+		'dir_total=' + dir_total_str,
 		'dir_used=' + fmt_mb(st.dir_used_mb),
 		'dir_rem=' + fmt_mb(st.dir_rem_mb),
 		'dir_pct=' + sprintf('%d', d_pct),
@@ -617,6 +638,7 @@ function run_query() {
 
 		st.ok = (parsed.has_fee || parsed.has_quota);
 		st.updated_ts = now_ts();
+		if (st.ok) st.last_auto_date = cur_ymd();
 		st.err = st.ok ? '' : '已收到回复但未能解析字段，见 /tmp/u60-usage-raw.txt';
 
 		fs.mkdir(STATE_DIR, 0o755);
@@ -651,6 +673,29 @@ if (cmd == 'status') {
 	let querying = fs.access(QUERY_FLAG, 'r') == true;
 	export_ui(st, querying, null);
 	print('{"ok":true}\n');
+} else if (cmd == 'boot-auto') {
+	let st = load_state();
+	export_ui(st, false, null);
+	let waited = 0;
+	while (waited < 60) {
+		let snap = get_modem_snap();
+		let plmn = (snap && snap.modem && snap.modem.registered_plmn) ? ('' + snap.modem.registered_plmn) : '';
+		let ymd = cur_ymd();
+		let yr = int(num(substr(ymd, 0, 4), 0));
+		if (plmn != '' && (yr >= 2025 || waited >= 40)) break;
+		sleep_s(5);
+		waited += 5;
+	}
+	st = load_state();
+	let today = cur_ymd();
+	if (st.ok && st.last_auto_date == today) {
+		export_ui(st, false, null);
+		print(sprintf('%J\n', { ok: true, skipped: 'already_queried_today', date: today }));
+		exit(0);
+	}
+	let r = run_query();
+	print(sprintf('%J\n', r));
+	exit(r.ok ? 0 : 1);
 } else if (cmd == 'query') {
 	let r = run_query();
 	print(sprintf('%J\n', r));
@@ -696,6 +741,6 @@ if (cmd == 'status') {
 		export_ui(st, false, null);
 	}
 } else {
-	print('Usage: u60-usage-ctl {status|refresh-ui|query|set-voice-plan <total_min> [used_offset_min]|parse-test [file]}\n');
+	print('Usage: u60-usage-ctl {status|refresh-ui|boot-auto|query|set-voice-plan <total_min> [used_offset_min]|parse-test [file]}\n');
 	exit(1);
 }
