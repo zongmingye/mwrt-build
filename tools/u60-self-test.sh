@@ -175,9 +175,11 @@ fi
 if strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-weather.state" && \
    strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-cell-opt.ui" && \
    strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-usage.ui" && \
+   strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "gen_total" && \
+   strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-sms-send.res" && \
    strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-usb-headset.status" && \
    strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-stk-cat.sock"; then
-    ok "u60-screen-ui contains Usage + CellOpt + Weather + Dialer/DTMF + STK/SMS features"
+    ok "u60-screen-ui contains Usage(3-col) + SMS-Reply + CellOpt + Weather + Dialer/DTMF + STK features"
 else
     fail "u60-screen-ui missing custom feature markers"
 fi
@@ -338,8 +340,9 @@ if [ -x /usr/sbin/u60-cell-opt ] && [ -f /www/luci-static/resources/view/u60/cel
 else
     fail "RPCD u60.cellopt or u60-cell-opt.ui failed"
 fi
-if [ -x /usr/sbin/u60-usage-ctl ] && [ -s /tmp/u60-usage.ui ]; then
-    ok "Carrier billing/quota engine u60-usage-ctl + /tmp/u60-usage.ui OK"
+if [ -x /usr/sbin/u60-usage-ctl ] && [ -s /tmp/u60-usage.ui ] && \
+   grep -q "^gen_total=" /tmp/u60-usage.ui && grep -q "boot-auto" /etc/init.d/u60-net-opt; then
+    ok "Carrier billing/quota engine u60-usage-ctl (3-col totals + daily boot-auto) OK"
 else
     fail "u60-usage-ctl or /tmp/u60-usage.ui missing"
 fi
