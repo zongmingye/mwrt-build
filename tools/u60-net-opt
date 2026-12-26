@@ -36,17 +36,33 @@ apply_rps_xps() {
     for f in /sys/class/net/wlan2/queues/tx-*/xps_cpus; do
         [ -w "$f" ] && echo 8 > "$f" 2>/dev/null || true
     done
+    # Pin rmnet_ipa0 RX RPS to CPU2 (mask 4, same core as IPA GSI IRQ 74) instead of CPU0
+    for f in /sys/class/net/rmnet_ipa0/queues/rx-*/rps_cpus; do
+        [ -w "$f" ] && echo 4 > "$f" 2>/dev/null || true
+    done
     # Ensure rps_flow_cnt is enabled when rps_sock_flow_entries is configured
     [ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 4096 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
-    for f in /sys/class/net/wlan2/queues/rx-*/rps_flow_cnt; do
+    for f in /sys/class/net/wlan2/queues/rx-*/rps_flow_cnt \
+             /sys/class/net/rmnet_ipa0/queues/rx-*/rps_flow_cnt \
+             /sys/class/net/rmnet_data0/queues/rx-*/rps_flow_cnt; do
         [ -w "$f" ] && echo 1024 > "$f" 2>/dev/null || true
     done
+    # Reduce cellular WAN uplink txqueuelen (1000 -> 250) to curb weak-signal bufferbloat while keeping fq+BBR pacing
+    ip link set dev rmnet_data0 txqueuelen 250 2>/dev/null || true
 }
 
 apply_sysctl() {
+    sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || true
+    sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_wmem="4096 131072 16777216" >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_frto=2 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_early_retrans=3 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_notsent_lowat=16384 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
     sysctl -w net.core.netdev_budget=600 >/dev/null 2>&1 || true
     sysctl -w net.core.netdev_budget_usecs=8000 >/dev/null 2>&1 || true
 }
