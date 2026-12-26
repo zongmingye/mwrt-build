@@ -1,0 +1,926 @@
+#!/usr/bin/ucode
+'use strict';
+/*
+ * u60-cell-opt: Automatic Optimal 5G Cell Selection & Movement-Aware Auto-Unlock
+ * for ZTE U60 Pro (MU5250 / SDX75).
+ *
+ * Commands:
+ *   status                 Print JSON status, config, baseline & candidate table
+ *   optimize [--force]     Benchmark AUTO + top NR5G candidates via RF & HTTP speedtest,
+ *                          then lock winner (or keep AUTO if no gain)
+ *   unlock [reason]        Immediately unlock NR/LTE cell lock & clear locked baseline
+ *   set-config <json>      Validate & persist JSON config
+ *   logs                   Print recent log lines
+ *   daemon                 Run background movement-detection & auto-reopt supervisor
+ */
+
+import * as fs from 'fs';
+
+const STATE_DIR      = '/data/openwrt-custom/state';
+const CFG_FILE       = STATE_DIR + '/u60-cell-opt.json';
+const STATE_TMP      = '/tmp/u60-cell-opt-state.json';
+const STATE_PERSIST  = STATE_DIR + '/u60-cell-opt-state.json';
+const LOG_FILE       = '/tmp/u60-cell-opt.log';
+const LOCK_DIR       = '/tmp/u60-cell-opt.runlock';
+const MODEM_LOCK_F   = STATE_DIR + '/modem-lock.json';
+const CELL_LOCK_FL   = '/tmp/u60-cell-lock.flock';
+
+const DL_URL_1 = 'http://yun.mcloud.139.com/hongseyunpan/2.43G.zip';
+const DL_URL_2 = 'http://download.taobaocdn.com/wireless/taobao4android/latest/701483.apk';
+const PING_HOST = '223.5.5.5';
+
+const DEFAULT_CFG = {
+	enabled: true,
+	auto_lock: true,
+	min_gain_pct: 5,
+	rsrp_drop_db: 12,
+	sinr_drop_db: 8,
+	oos_unlock_sec: 20,
+	max_candidates: 3,
+	speedtest_sec: 8,
+	cooldown_min: 10
+};
+
+function sleep_s(sec) {
+	system(['sleep', sprintf('%d', sec)]);
+}
+
+function now_ts() {
+	return time();
+}
+
+function fmt_time(ts) {
+	let p = fs.popen(sprintf("date -d '@%d' '+%%Y-%%m-%%d %%H:%%M:%%S' 2>/dev/null || date '+%%Y-%%m-%%d %%H:%%M:%%S'", ts), 'r');
+	let out = p ? trim(p.read('all') ?? '') : '';
+	if (p) p.close();
+	return out != '' ? out : ('' + ts);
+}
+
+function read_json(path, defval) {
+	let raw = fs.readfile(path);
+	if (!raw) return defval;
+	try {
+		let j = json(raw);
+		return (j != null) ? j : defval;
+	} catch (e) {
+		return defval;
+	}
+}
+
+function my_pid() {
+	let s = fs.readfile('/proc/self/stat') ?? '';
+	let m = match(s, /^([0-9]+)/);
+	return m ? int(m[1], 10) : 0;
+}
+
+const MY_PID = my_pid();
+
+function write_json_atomic(path, obj) {
+	let tmp = path + '.tmp.' + MY_PID;
+	fs.writefile(tmp, sprintf('%J\n', obj));
+	fs.rename(tmp, path);
+}
+
+function append_log(msg) {
+	let line = sprintf('[%s] %s\n', fmt_time(now_ts()), msg);
+	let cur = fs.readfile(LOG_FILE) ?? '';
+	let lines = split(cur, '\n');
+	let kept = [];
+	for (let l in lines) {
+		if (l != '') push(kept, l);
+	}
+	push(kept, trim(line));
+	if (length(kept) > 200) {
+		kept = slice(kept, length(kept) - 200);
+	}
+	fs.writefile(LOG_FILE, join('\n', kept) + '\n');
+}
+
+function sh_out(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let d = p.read('all') ?? '';
+	p.close();
+	return d;
+}
+
+function pid_alive(pid) {
+	if (!pid || pid <= 0) return false;
+	return fs.access('/proc/' + pid, 'r') == true;
+}
+
+function num(v, defval) {
+	if (v == null || v == '') return defval;
+	let t = type(v);
+	if (t == 'int' || t == 'double') return v;
+	if (t == 'string') {
+		let s = trim(v);
+		if (!match(s, /^-?[0-9]+(\.[0-9]+)?$/)) return defval;
+		try { return json(s); } catch (e) { return defval; }
+	}
+	return defval;
+}
+
+function clamp(v, lo, hi) {
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+function load_cfg() {
+	fs.mkdir(STATE_DIR, 0o755);
+	let raw = read_json(CFG_FILE, {});
+	if (type(raw) != 'object') raw = {};
+	return {
+		enabled:        raw.enabled === false ? false : true,
+		auto_lock:      raw.auto_lock === false ? false : true,
+		min_gain_pct:   clamp(int(num(raw.min_gain_pct, DEFAULT_CFG.min_gain_pct)), 0, 50),
+		rsrp_drop_db:   clamp(int(num(raw.rsrp_drop_db, DEFAULT_CFG.rsrp_drop_db)), 5, 30),
+		sinr_drop_db:   clamp(int(num(raw.sinr_drop_db, DEFAULT_CFG.sinr_drop_db)), 3, 25),
+		oos_unlock_sec: clamp(int(num(raw.oos_unlock_sec, DEFAULT_CFG.oos_unlock_sec)), 10, 120),
+		max_candidates: clamp(int(num(raw.max_candidates, DEFAULT_CFG.max_candidates)), 1, 5),
+		speedtest_sec:  clamp(int(num(raw.speedtest_sec, DEFAULT_CFG.speedtest_sec)), 5, 20),
+		cooldown_min:   clamp(int(num(raw.cooldown_min, DEFAULT_CFG.cooldown_min)), 1, 120)
+	};
+}
+
+function save_cfg(raw) {
+	fs.mkdir(STATE_DIR, 0o755);
+	let cur = load_cfg();
+	let next = {
+		enabled:        raw.enabled != null ? !!raw.enabled : cur.enabled,
+		auto_lock:      raw.auto_lock != null ? !!raw.auto_lock : cur.auto_lock,
+		min_gain_pct:   clamp(int(num(raw.min_gain_pct, cur.min_gain_pct)), 0, 50),
+		rsrp_drop_db:   clamp(int(num(raw.rsrp_drop_db, cur.rsrp_drop_db)), 5, 30),
+		sinr_drop_db:   clamp(int(num(raw.sinr_drop_db, cur.sinr_drop_db)), 3, 25),
+		oos_unlock_sec: clamp(int(num(raw.oos_unlock_sec, cur.oos_unlock_sec)), 10, 120),
+		max_candidates: clamp(int(num(raw.max_candidates, cur.max_candidates)), 1, 5),
+		speedtest_sec:  clamp(int(num(raw.speedtest_sec, cur.speedtest_sec)), 5, 20),
+		cooldown_min:   clamp(int(num(raw.cooldown_min, cur.cooldown_min)), 1, 120)
+	};
+	write_json_atomic(CFG_FILE, next);
+	return next;
+}
+
+function load_state() {
+	let st = read_json(STATE_TMP, null);
+	if (type(st) != 'object') st = read_json(STATE_PERSIST, null);
+	if (type(st) != 'object') {
+		st = {
+			optimizing: false,
+			opt_pid: 0,
+			mode: 'auto',
+			last_reason: '尚未执行择优',
+			last_opt_ts: 0,
+			last_unlock_ts: 0,
+			pending_reopt: false,
+			baseline: null,
+			candidates: [],
+			winner: null
+		};
+	}
+	if (st.optimizing && !pid_alive(num(st.opt_pid, 0))) {
+		st.optimizing = false;
+		st.opt_pid = 0;
+	}
+	return st;
+}
+
+function save_state(st, persist) {
+	write_json_atomic(STATE_TMP, st);
+	if (persist) {
+		fs.mkdir(STATE_DIR, 0o755);
+		write_json_atomic(STATE_PERSIST, st);
+	}
+}
+
+function acquire_lock() {
+	if (system(['mkdir', LOCK_DIR]) == 0) {
+		fs.writefile(LOCK_DIR + '/pid', sprintf('%d\n', MY_PID));
+		return true;
+	}
+	let old = int(num(trim(fs.readfile(LOCK_DIR + '/pid') ?? '0'), 0));
+	if (old > 0 && !pid_alive(old)) {
+		system(['rm', '-rf', LOCK_DIR]);
+		if (system(['mkdir', LOCK_DIR]) == 0) {
+			fs.writefile(LOCK_DIR + '/pid', sprintf('%d\n', MY_PID));
+			return true;
+		}
+	}
+	return false;
+}
+
+function release_lock() {
+	system(['rm', '-rf', LOCK_DIR]);
+}
+
+function get_modem_snap() {
+	let out = sh_out('u60-ctl status 2>/dev/null');
+	if (!out) return null;
+	try { return json(out); } catch (e) { return null; }
+}
+
+function get_modem_lock() {
+	let ml = read_json(MODEM_LOCK_F, {});
+	return (type(ml) == 'object') ? ml : {};
+}
+
+function get_neighbors() {
+	let out = sh_out('u60-ctl neighbors 2>/dev/null');
+	if (!out) return [];
+	try {
+		let j = json(out);
+		return (j && type(j.cells) == 'array') ? j.cells : [];
+	} catch (e) {
+		return [];
+	}
+}
+
+function get_rx_bytes() {
+	let s = trim(fs.readfile('/sys/class/net/rmnet_data0/statistics/rx_bytes') ?? '0');
+	return num(s, 0);
+}
+
+function cell_lock_flock_busy() {
+	// Return true if /tmp/u60-cell-lock.flock is currently held by u60-ctl helper
+	return system(['sh', '-c', sprintf('[ -e %s ] && ! flock -n %s true 2>/dev/null', CELL_LOCK_FL, CELL_LOCK_FL)]) == 0;
+}
+
+function wait_for_auto_wan(max_sec) {
+	let waited = 0;
+	while (waited < max_sec) {
+		let st = get_modem_snap();
+		if (st && st.modem && st.modem.registered && st.wan && st.wan.ipv4 && st.wan.ipv4 != '') {
+			return st;
+		}
+		sleep_s(2);
+		waited += 2;
+	}
+	return get_modem_snap();
+}
+
+function wait_for_locked_camp(target_pci, target_arfcn, max_sec) {
+	// Wait 5s first so the async AT+CFUN=4 -> AT+CFUN=1 -> u60-5g start helper actually begins
+	// (prevents false-early match on the old cell before CFUN tears down WAN).
+	sleep_s(5);
+	let waited = 5;
+	while (waited < max_sec) {
+		let busy = cell_lock_flock_busy();
+		let st = get_modem_snap();
+		if (!busy && st && st.modem && st.modem.registered && st.wan && st.wan.ipv4 && st.wan.ipv4 != '') {
+			let cur_pci = int(num(st.modem.pci, -1));
+			let cur_arfcn = int(num(st.modem.arfcn, 0));
+			if (cur_pci == target_pci && (target_arfcn <= 0 || cur_arfcn == target_arfcn)) {
+				return { ok: true, snap: st, cur_pci: cur_pci, cur_arfcn: cur_arfcn, has_wan: true };
+			}
+		}
+		sleep_s(2);
+		waited += 2;
+	}
+	let final_st = get_modem_snap();
+	let cur_pci = (final_st && final_st.modem) ? int(num(final_st.modem.pci, -1)) : -1;
+	let cur_arfcn = (final_st && final_st.modem) ? int(num(final_st.modem.arfcn, 0)) : 0;
+	let has_wan = !!(final_st && final_st.modem && final_st.modem.registered && final_st.wan && final_st.wan.ipv4 && final_st.wan.ipv4 != '');
+	let matched = (cur_pci == target_pci && (target_arfcn <= 0 || cur_arfcn == target_arfcn));
+	return { ok: (has_wan && matched), snap: final_st, cur_pci: cur_pci, cur_arfcn: cur_arfcn, has_wan: has_wan };
+}
+
+function scs_for_band(band) {
+	let b = int(num(band, 0));
+	if (b == 38 || b == 40 || b == 41 || b == 48 || b == 77 || b == 78 || b == 79) return 30;
+	return 15;
+}
+
+function band_weight(band) {
+	let b = int(num(band, 0));
+	if (b == 79 || b == 78 || b == 41) return 25;
+	if (b == 1 || b == 3 || b == 40) return 10;
+	return 0;
+}
+
+function ping_avg_ms(host, count) {
+	let out = sh_out(sprintf("ping -c %d -W 2 %s 2>/dev/null", count, host));
+	let m = match(out, /round-trip[^=]*=\s*[0-9.]+\/([0-9.]+)\//);
+	if (m) return num(m[1], 99.0);
+	let m2 = match(out, /time=([0-9.]+)/);
+	if (m2) return num(m2[1], 99.0);
+	return 99.0;
+}
+
+function run_speedtest_burst(dur_sec) {
+	let rx0 = get_rx_bytes();
+	let pid_file = sprintf('/tmp/.u60-cellopt-pids.%d', MY_PID);
+	let stop_file = sprintf('/tmp/.u60-cellopt-stop.%d', MY_PID);
+	fs.unlink(pid_file);
+	fs.unlink(stop_file);
+
+	let script = sprintf(
+		"rm -f '%s' '%s'; " +
+		"i=1; while [ $i -le 8 ]; do " +
+		"  if [ $i -le 5 ]; then u='%s'; else u='%s'; fi; " +
+		"  ( while [ ! -f '%s' ]; do curl -s -o /dev/null --connect-timeout 3 --max-time %d \"$u\" 2>/dev/null || sleep 1; done ) & " +
+		"  echo $! >> '%s'; " +
+		"  i=$((i + 1)); " +
+		"done; " +
+		"sleep %d; " +
+		"touch '%s'; " +
+		"for p in $(cat '%s' 2>/dev/null); do kill \"$p\" 2>/dev/null || true; done; " +
+		"sleep 1; " +
+		"for p in $(cat '%s' 2>/dev/null); do pkill -P \"$p\" 2>/dev/null || true; kill -9 \"$p\" 2>/dev/null || true; done; " +
+		"rm -f '%s' '%s'",
+		pid_file, stop_file,
+		DL_URL_1, DL_URL_2,
+		stop_file, dur_sec + 2,
+		pid_file,
+		dur_sec,
+		stop_file,
+		pid_file,
+		pid_file,
+		pid_file, stop_file
+	);
+	system(['sh', '-c', script]);
+	let rx1 = get_rx_bytes();
+	let delta = rx1 - rx0;
+	if (delta < 0) delta = 0;
+	let mbps = (delta * 8.0) / dur_sec / 1000000.0;
+	return int(mbps * 10 + 0.5) / 10.0;
+}
+
+function calc_score(dl_mbps, sinr, ping_ms) {
+	let s_val = (sinr != null) ? clamp(num(sinr, 0), -5.0, 25.0) : 0.0;
+	let p_pen = (ping_ms > 40.0) ? (ping_ms - 40.0) * 0.4 : 0.0;
+	let sc = dl_mbps * (1.0 + s_val * 0.008) - p_pen;
+	if (sc < 0) sc = 0;
+	return int(sc * 10 + 0.5) / 10.0;
+}
+
+function top_neighbor_pcis(cells, n) {
+	let arr = [];
+	let seen = {};
+	for (let c in cells) {
+		if (!c || c.rat != 'NR5G') continue;
+		if (c.age_ms != null && num(c.age_ms, 0) > 15000) continue;
+		let pci = int(num(c.pci, 0));
+		if (pci <= 0 || seen[pci]) continue;
+		seen[pci] = true;
+		push(arr, { pci: pci, rsrp: num(c.rsrp, -140) });
+	}
+	sort(arr, (a, b) => b.rsrp - a.rsrp);
+	let res = [];
+	for (let i = 0; i < length(arr) && i < n; i++) push(res, arr[i].pci);
+	return res;
+}
+
+function pci_overlap(a, b) {
+	if (!length(a) || !length(b)) return 1.0;
+	let setb = {};
+	for (let x in b) setb[x] = true;
+	let hit = 0;
+	for (let x in a) if (setb[x]) hit++;
+	let denom = length(a) < length(b) ? length(a) : length(b);
+	return denom > 0 ? (hit * 1.0) / denom : 1.0;
+}
+
+function rank_candidates(cells, cur_pci, cur_arfcn, cur_band_num, cur_rsrp, cur_sinr, max_cands) {
+	// Deduplicate fresh NR5G cells (age_ms <= 15000) by (pci, arfcn)
+	let map = {};
+	let by_arfcn = {};
+	for (let c in cells) {
+		if (!c || c.rat != 'NR5G') continue;
+		if (c.age_ms != null && num(c.age_ms, 0) > 15000) continue;
+		let pci = int(num(c.pci, 0));
+		let arfcn = int(num(c.arfcn, 0));
+		let rsrp = num(c.rsrp, -140);
+		if (pci <= 0 || arfcn <= 0 || rsrp <= -112) continue;
+		let key = sprintf('%d@%d', pci, arfcn);
+		if (!map[key] || rsrp > map[key].rsrp) {
+			map[key] = {
+				pci: pci,
+				arfcn: arfcn,
+				band: int(num(c.band, 0)),
+				rsrp: rsrp,
+				rsrq: c.rsrq != null ? num(c.rsrq, null) : null,
+				sinr: c.sinr != null ? num(c.sinr, null) : null,
+				serving: !!c.serving,
+				scope: c.scope ?? ''
+			};
+		}
+		if (!by_arfcn[arfcn]) by_arfcn[arfcn] = [];
+		push(by_arfcn[arfcn], { pci: pci, rsrp: rsrp });
+	}
+
+	// Ensure live serving cell is always present even if QSH neighbor snapshot missed it
+	if (cur_pci > 0 && cur_arfcn > 0) {
+		let skey = sprintf('%d@%d', cur_pci, cur_arfcn);
+		if (!map[skey]) {
+			map[skey] = {
+				pci: cur_pci,
+				arfcn: cur_arfcn,
+				band: cur_band_num > 0 ? cur_band_num : 41,
+				rsrp: cur_rsrp,
+				rsrq: null,
+				sinr: cur_sinr,
+				serving: true,
+				scope: 'serving'
+			};
+			if (!by_arfcn[cur_arfcn]) by_arfcn[cur_arfcn] = [];
+			push(by_arfcn[cur_arfcn], { pci: cur_pci, rsrp: cur_rsrp });
+		}
+	}
+
+	let cands = [];
+	for (let k, cand in map) {
+		let strongest_other = -999;
+		for (let other in by_arfcn[cand.arfcn] ?? []) {
+			if (other.pci != cand.pci && other.rsrp > strongest_other) {
+				strongest_other = other.rsrp;
+			}
+		}
+		let delta = (strongest_other > -900) ? (cand.rsrp - strongest_other) : 15.0;
+		let sinr_bonus = (cand.sinr != null) ? (cand.sinr * 1.2) : 0.0;
+		cand.delta_rsrp = int(delta * 10 + 0.5) / 10.0;
+		cand.pre_score = int((band_weight(cand.band) + (cand.rsrp + 120.0) + clamp(delta, -10.0, 15.0) * 1.5 + sinr_bonus) * 10 + 0.5) / 10.0;
+		cand.scs = scs_for_band(cand.band);
+		push(cands, cand);
+	}
+	sort(cands, (a, b) => b.pre_score - a.pre_score);
+
+	// Ensure current serving (pci, arfcn) is included if present in list
+	let selected = [];
+	let seen_key = {};
+	for (let c in cands) {
+		if (c.pci == cur_pci && c.arfcn == cur_arfcn) {
+			push(selected, c);
+			seen_key[sprintf('%d@%d', c.pci, c.arfcn)] = true;
+			break;
+		}
+	}
+	for (let c in cands) {
+		if (length(selected) >= max_cands) break;
+		let k = sprintf('%d@%d', c.pci, c.arfcn);
+		if (seen_key[k]) continue;
+		seen_key[k] = true;
+		push(selected, c);
+	}
+	return selected;
+}
+
+function do_unlock(reason, mark_pending) {
+	sh_out('u60-ctl unlock-cell >/dev/null 2>&1');
+	sh_out('(sleep 4; /usr/sbin/u60-net-opt >/dev/null 2>&1) &');
+	append_log(sprintf('已自动取消锁小区 (%s)', reason));
+	let st = load_state();
+	st.mode = 'auto';
+	st.last_reason = reason;
+	st.last_unlock_ts = now_ts();
+	st.winner = null;
+	if (mark_pending) st.pending_reopt = true;
+	save_state(st, true);
+	return st;
+}
+
+function run_optimize(trigger_reason, force) {
+	let cfg = load_cfg();
+	if (!acquire_lock()) {
+		return { ok: false, error: 'already_running' };
+	}
+
+	let st = load_state();
+	try {
+		let snap0 = get_modem_snap();
+		if (snap0 && snap0.voice_state && snap0.voice_state != 'idle') {
+			append_log('跳过择优：当前正在语音通话中');
+			release_lock();
+			return { ok: false, error: 'voice_active' };
+		}
+
+		st.optimizing = true;
+		st.opt_pid = MY_PID;
+		st.last_reason = trigger_reason;
+		st.pending_reopt = false;
+		st.candidates = [];
+		save_state(st, false);
+
+		append_log(sprintf('开始 5G 自动择优测速 (%s)...', trigger_reason));
+
+		// Step 1: Unlock first to measure true AUTO baseline
+		let ml = get_modem_lock();
+		if (ml.nr_locked || ml.lte_locked) {
+			sh_out('u60-ctl unlock-cell >/dev/null 2>&1');
+			sleep_s(2);
+		}
+		let auto_snap = wait_for_auto_wan(14);
+		if (!auto_snap || !auto_snap.modem || !auto_snap.modem.registered) {
+			append_log('择优终止：AUTO 模式下基带未注册网络');
+			st.optimizing = false;
+			st.opt_pid = 0;
+			st.mode = 'auto';
+			st.last_reason = '基带未注册，保持自动模式';
+			save_state(st, true);
+			release_lock();
+			return { ok: false, error: 'not_registered' };
+		}
+
+		// Step 2: Warm L1 QSH neighbor list
+		let nbrs = get_neighbors();
+		sleep_s(3);
+		let nbrs2 = get_neighbors();
+		if (length(nbrs2) >= length(nbrs)) nbrs = nbrs2;
+
+		let am = auto_snap.modem;
+		let auto_pci = int(num(am.pci, 0));
+		let auto_arfcn = int(num(am.arfcn, 0));
+		let auto_bw = int(num(am.bandwidth_mhz, 0));
+		let auto_rsrp = num(am.rsrp, -140);
+		let auto_sinr = am.sinr != null ? num(am.sinr, 0) : 0;
+		let auto_band = am.band ?? '';
+		let auto_tac = '' + (am.tac ?? '');
+		let auto_cid = '' + (am.cell_id ?? '');
+
+		append_log(sprintf('基准测速 AUTO: PCI %d @ %d (%s, %dMHz, RSRP %.1f, SINR %.1f)', auto_pci, auto_arfcn, auto_band, auto_bw, auto_rsrp, auto_sinr));
+		let auto_dl = run_speedtest_burst(cfg.speedtest_sec);
+		let auto_ping = ping_avg_ms(PING_HOST, 3);
+		let auto_score = calc_score(auto_dl, auto_sinr, auto_ping);
+
+		let results = [{
+			type: 'auto',
+			label: sprintf('AUTO (%s)', auto_band),
+			pci: auto_pci,
+			arfcn: auto_arfcn,
+			band: auto_band,
+			bw: auto_bw,
+			rsrp: auto_rsrp,
+			sinr: auto_sinr,
+			delta_rsrp: null,
+			dl_mbps: auto_dl,
+			ping_ms: auto_ping,
+			score: auto_score,
+			status: 'ok',
+			selected: false
+		}];
+		st.candidates = results;
+		save_state(st, false);
+		append_log(sprintf('AUTO 结果: %.1f Mbps | Ping %.1fms | 评分 %.1f', auto_dl, auto_ping, auto_score));
+
+		// Step 3: Rank & test NR5G candidates
+		let bm = match(auto_band, /n([0-9]+)/);
+		let auto_band_num = bm ? int(bm[1], 10) : 41;
+		let ranked = rank_candidates(nbrs, auto_pci, auto_arfcn, auto_band_num, auto_rsrp, auto_sinr, cfg.max_candidates);
+		let best_locked = null;
+
+		for (let i = 0; i < length(ranked); i++) {
+			let c = ranked[i];
+			let check_v = get_modem_snap();
+			if (check_v && check_v.voice_state && check_v.voice_state != 'idle') {
+				append_log('检测到语音来电，中断寻优并恢复解锁');
+				sh_out('u60-ctl unlock-cell >/dev/null 2>&1');
+				break;
+			}
+
+			append_log(sprintf('测试候选 %d/%d: PCI %d @ %d (n%d, RSRP %.1f, Δ%.1f dB)', i + 1, length(ranked), c.pci, c.arfcn, c.band, c.rsrp, c.delta_rsrp));
+			let lock_out = sh_out(sprintf('u60-ctl lock-cell NR5G %d %d %d %d 2>/dev/null', c.pci, c.arfcn, c.scs, c.band));
+			let lock_j = null;
+			try { lock_j = json(lock_out); } catch (e) {}
+			if (!lock_j || !lock_j.ok) {
+				push(results, {
+					type: 'locked',
+					label: sprintf('PCI %d @ %d (n%d)', c.pci, c.arfcn, c.band),
+					pci: c.pci, arfcn: c.arfcn, band: 'n' + c.band, bw: 0,
+					rsrp: c.rsrp, sinr: c.sinr, delta_rsrp: c.delta_rsrp,
+					dl_mbps: 0, ping_ms: 0, score: 0, status: 'lock_failed', selected: false
+				});
+				st.candidates = results;
+				save_state(st, false);
+				continue;
+			}
+
+			let camp = wait_for_locked_camp(c.pci, c.arfcn, 24);
+			if (!camp.ok) {
+				append_log(sprintf('候选 PCI %d @ %d 未能成功驻留 (当前 PCI %d @ %d, WAN=%s)', c.pci, c.arfcn, camp.cur_pci ?? -1, camp.cur_arfcn ?? 0, camp.has_wan ? 'UP' : 'DOWN'));
+				push(results, {
+					type: 'locked',
+					label: sprintf('PCI %d @ %d (n%d)', c.pci, c.arfcn, c.band),
+					pci: c.pci, arfcn: c.arfcn, band: 'n' + c.band, bw: 0,
+					rsrp: c.rsrp, sinr: c.sinr, delta_rsrp: c.delta_rsrp,
+					dl_mbps: 0, ping_ms: 0, score: 0, status: 'uncampable', selected: false
+				});
+				st.candidates = results;
+				save_state(st, false);
+				continue;
+			}
+
+			// Wait 2s for 5G-A CA SCCs to attach
+			sleep_s(2);
+			let cs = get_modem_snap() ?? camp.snap;
+			let cm = cs.modem ?? {};
+			let c_bw = int(num(cm.bandwidth_mhz, 0));
+			let c_rsrp = num(cm.rsrp, c.rsrp);
+			let c_sinr = cm.sinr != null ? num(cm.sinr, 0) : 0;
+			let c_band = cm.band ?? ('n' + c.band);
+			let c_dl = run_speedtest_burst(cfg.speedtest_sec);
+			let c_ping = ping_avg_ms(PING_HOST, 3);
+			let c_score = calc_score(c_dl, c_sinr, c_ping);
+
+			let entry = {
+				type: 'locked',
+				label: sprintf('PCI %d @ %d (%s)', c.pci, c.arfcn, c_band),
+				pci: c.pci,
+				arfcn: c.arfcn,
+				scs: c.scs,
+				band_num: c.band,
+				band: c_band,
+				bw: c_bw,
+				rsrp: c_rsrp,
+				sinr: c_sinr,
+				delta_rsrp: c.delta_rsrp,
+				dl_mbps: c_dl,
+				ping_ms: c_ping,
+				score: c_score,
+				status: 'ok',
+				selected: false
+			};
+			push(results, entry);
+			st.candidates = results;
+			save_state(st, false);
+			append_log(sprintf('候选 PCI %d (%s %dMHz): %.1f Mbps | SINR %.1f | Ping %.1fms | 评分 %.1f', c.pci, c_band, c_bw, c_dl, c_sinr, c_ping, c_score));
+
+			if (!best_locked || c_score > best_locked.score) {
+				best_locked = entry;
+			}
+		}
+
+		// Step 4: Choose winner (never downgrade a faster 3CC AUTO link to a slower locked link)
+		let use_lock = false;
+		if (cfg.auto_lock && best_locked) {
+			let gain_ok = (best_locked.score >= auto_score * (1.0 + cfg.min_gain_pct / 100.0));
+			let anti_pingpong = (best_locked.pci == auto_pci && best_locked.bw >= auto_bw && best_locked.dl_mbps >= auto_dl * 0.95);
+			if (gain_ok || anti_pingpong) use_lock = true;
+		}
+
+		let final_snap = null;
+		let decision_msg = '';
+		if (use_lock && best_locked) {
+			let cur_ml = get_modem_lock();
+			if (!(cur_ml.nr_locked && int(num(cur_ml.nr_pci, 0)) == best_locked.pci && int(num(cur_ml.nr_arfcn, 0)) == best_locked.arfcn)) {
+				sh_out(sprintf('u60-ctl lock-cell NR5G %d %d %d %d >/dev/null 2>&1', best_locked.pci, best_locked.arfcn, best_locked.scs, best_locked.band_num));
+				let w = wait_for_locked_camp(best_locked.pci, best_locked.arfcn, 24);
+				final_snap = w.snap;
+				if (!w.ok) {
+					use_lock = false;
+				}
+			} else {
+				final_snap = get_modem_snap();
+			}
+		}
+
+		if (use_lock && best_locked) {
+			best_locked.selected = true;
+			st.mode = 'locked';
+			st.winner = best_locked;
+			decision_msg = sprintf('已择优锁定 PCI %d @ %d (%s, %.1f Mbps, 评分 %.1f vs AUTO %.1f)', best_locked.pci, best_locked.arfcn, best_locked.band, best_locked.dl_mbps, best_locked.score, auto_score);
+		} else {
+			sh_out('u60-ctl unlock-cell >/dev/null 2>&1');
+			final_snap = wait_for_auto_wan(14);
+			results[0].selected = true;
+			st.mode = 'auto';
+			st.winner = results[0];
+			if (best_locked) {
+				decision_msg = sprintf('保持 AUTO (%s, %.1f Mbps, 评分 %.1f 优于最优锁定 %.1f)', auto_band, auto_dl, auto_score, best_locked.score);
+			} else {
+				decision_msg = sprintf('保持 AUTO (%s, %.1f Mbps，无更优可驻留候选)', auto_band, auto_dl);
+			}
+		}
+
+		// Re-apply u60-net-opt because u60-5g restart resets rmnet_data0 qlen, RPS, IRQ affinity & TCP sysctls
+		sh_out('/usr/sbin/u60-net-opt >/dev/null 2>&1');
+
+		let fm = (final_snap && final_snap.modem) ? final_snap.modem : am;
+		let fp = top_neighbor_pcis(nbrs, 5);
+		st.baseline = {
+			ts: now_ts(),
+			pci: int(num(fm.pci, auto_pci)),
+			arfcn: int(num(fm.arfcn, auto_arfcn)),
+			tac: '' + (fm.tac ?? auto_tac),
+			cell_id: '' + (fm.cell_id ?? auto_cid),
+			band: fm.band ?? auto_band,
+			bw: int(num(fm.bandwidth_mhz, auto_bw)),
+			rsrp: num(fm.rsrp, auto_rsrp),
+			sinr: fm.sinr != null ? num(fm.sinr, 0) : auto_sinr,
+			dl_mbps: st.winner ? st.winner.dl_mbps : auto_dl,
+			top_pcis: fp
+		};
+		st.candidates = results;
+		st.last_opt_ts = now_ts();
+		st.last_reason = decision_msg;
+		st.optimizing = false;
+		st.opt_pid = 0;
+		save_state(st, true);
+		append_log(decision_msg);
+		release_lock();
+		return { ok: true, state: st };
+	} catch (err) {
+		append_log('择优异常: ' + err);
+		st.optimizing = false;
+		st.opt_pid = 0;
+		save_state(st, true);
+		release_lock();
+		return { ok: false, error: '' + err };
+	}
+}
+
+function run_daemon() {
+	append_log('u60-cell-opt 守护进程启动，等待基带就绪 (25s)...');
+	sleep_s(25);
+
+	// Boot guard: if locked with no service or no WAN IPv4 (and not actively optimizing), immediately unlock!
+	let boot_state = load_state();
+	let boot_ml = get_modem_lock();
+	let boot_st = get_modem_snap();
+	if (!boot_state.optimizing && boot_ml.nr_locked && (!boot_st || !boot_st.modem || !boot_st.modem.registered || !boot_st.wan || !boot_st.wan.ipv4)) {
+		do_unlock('启动保护：锁小区状态下无网络/无 IP', true);
+	}
+
+	let oos_sec = 0;
+	let low_rsrp_cnt = 0;
+	let low_sinr_cnt = 0;
+	let drift_cnt = 0;
+	let tick = 0;
+
+	while (true) {
+		sleep_s(15);
+		tick++;
+
+		let cfg = load_cfg();
+		let st = load_state();
+		if (st.optimizing) continue;
+
+		let snap = get_modem_snap();
+		if (!snap || !snap.modem) continue;
+
+		// Never disturb active voice calls
+		if (snap.voice_state && snap.voice_state != 'idle') continue;
+
+		let ml = get_modem_lock();
+		let is_locked = !!ml.nr_locked;
+		let reg = !!snap.modem.registered;
+		let has_wan = !!(snap.wan && snap.wan.ipv4 && snap.wan.ipv4 != '');
+		let cur_rsrp = num(snap.modem.rsrp, -140);
+		let cur_sinr = snap.modem.sinr != null ? num(snap.modem.sinr, 0) : 0;
+		let cur_pci = int(num(snap.modem.pci, 0));
+		let cur_tac = '' + (snap.modem.tac ?? '');
+		let rx_bps = num(snap.rx_bps, 0);
+		let traffic_idle = (rx_bps < 4000000); // < 32 Mbps
+
+		if (is_locked) {
+			// Failsafe OOS unlock (even if enabled=false, protect connectivity!)
+			if (!reg || !has_wan) {
+				oos_sec += 15;
+				if (oos_sec >= cfg.oos_unlock_sec) {
+					do_unlock(sprintf('脱网保护：连续 %ds 无服务/无 IP', oos_sec), cfg.enabled);
+					oos_sec = 0; low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
+				}
+				continue;
+			}
+			oos_sec = 0;
+
+			if (!cfg.enabled) continue;
+
+			let bl = st.baseline;
+			if (bl) {
+				if (cur_rsrp <= bl.rsrp - cfg.rsrp_drop_db || cur_rsrp < -105) low_rsrp_cnt++;
+				else low_rsrp_cnt = 0;
+
+				if (cur_sinr <= bl.sinr - cfg.sinr_drop_db || cur_sinr < 0) low_sinr_cnt++;
+				else low_sinr_cnt = 0;
+
+				let locked_pci = int(num(ml.nr_pci, bl.pci));
+				if ((locked_pci > 0 && cur_pci > 0 && cur_pci != locked_pci) || (bl.tac != '' && cur_tac != '' && cur_tac != bl.tac)) {
+					drift_cnt++;
+				} else {
+					drift_cnt = 0;
+				}
+
+				if (low_rsrp_cnt >= 3) {
+					do_unlock(sprintf('位置移动/信号衰减: RSRP %.1f→%.1f dBm', bl.rsrp, cur_rsrp), true);
+					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
+				} else if (low_sinr_cnt >= 4) {
+					do_unlock(sprintf('干扰恶化/位置移动: SINR %.1f→%.1f dB', bl.sinr, cur_sinr), true);
+					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
+				} else if (drift_cnt >= 2) {
+					do_unlock(sprintf('小区/TAC 漂移: PCI %d→%d, TAC %s→%s', locked_pci, cur_pci, bl.tac, cur_tac), true);
+					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
+				}
+			}
+			continue;
+		}
+
+		// Unlocked (AUTO) mode
+		oos_sec = 0; low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
+		if (!cfg.enabled) continue;
+
+		// Pending re-optimization after movement unlock
+		if (st.pending_reopt && reg && has_wan) {
+			let since_unlock = now_ts() - num(st.last_unlock_ts, 0);
+			if (since_unlock >= 15 && traffic_idle) {
+				run_optimize('设备移动后自动重新择优', true);
+				continue;
+			}
+		}
+
+		// Periodic movement fingerprint check while in AUTO (every 60s)
+		if ((tick % 4) == 0 && reg && has_wan && st.baseline && traffic_idle) {
+			let since_opt = now_ts() - num(st.last_opt_ts, 0);
+			if (since_opt >= cfg.cooldown_min * 60) {
+				let bl = st.baseline;
+				let moved = false;
+				let reason = '';
+				if (bl.tac != '' && cur_tac != '' && cur_tac != bl.tac) {
+					moved = true;
+					reason = sprintf('检测到 TAC 变化 (%s→%s)，自动重新择优', bl.tac, cur_tac);
+				} else {
+					let nbrs = get_neighbors();
+					let cur_top = top_neighbor_pcis(nbrs, 5);
+					let ov = pci_overlap(bl.top_pcis ?? [], cur_top);
+					let dr = cur_rsrp - bl.rsrp;
+					if (dr < 0) dr = -dr;
+					if (ov < 0.4 && dr >= 8.0) {
+						moved = true;
+						reason = sprintf('检测到环境移动 (邻区重合度 %.0f%%, RSRP 变化 %.1f dB)，自动重新择优', ov * 100, dr);
+					}
+				}
+				if (moved) {
+					run_optimize(reason, false);
+				}
+			}
+		}
+	}
+}
+
+function get_logs() {
+	let raw = fs.readfile(LOG_FILE) ?? '';
+	let lines = split(trim(raw), '\n');
+	return (length(lines) == 1 && lines[0] == '') ? [] : lines;
+}
+
+function build_status_json() {
+	let cfg = load_cfg();
+	let st = load_state();
+	let snap = get_modem_snap();
+	let ml = get_modem_lock();
+	let live = null;
+	if (snap && snap.modem) {
+		live = {
+			registered: !!snap.modem.registered,
+			rat: snap.modem.rat ?? '',
+			band: snap.modem.band ?? '',
+			bw: int(num(snap.modem.bandwidth_mhz, 0)),
+			pci: int(num(snap.modem.pci, 0)),
+			arfcn: int(num(snap.modem.arfcn, 0)),
+			tac: '' + (snap.modem.tac ?? ''),
+			rsrp: num(snap.modem.rsrp, -140),
+			rsrq: snap.modem.rsrq != null ? num(snap.modem.rsrq, null) : null,
+			sinr: snap.modem.sinr != null ? num(snap.modem.sinr, null) : null,
+			ipv4: (snap.wan && snap.wan.ipv4) ? snap.wan.ipv4 : '',
+			voice_state: snap.voice_state ?? 'idle',
+			nr_locked: !!ml.nr_locked,
+			locked_pci: int(num(ml.nr_pci, 0)),
+			locked_arfcn: int(num(ml.nr_arfcn, 0))
+		};
+	}
+	return {
+		ok: true,
+		config: cfg,
+		state: st,
+		live: live
+	};
+}
+
+let cmd = ARGV[0] ?? 'status';
+if (cmd == 'status') {
+	print(sprintf('%J\n', build_status_json()));
+} else if (cmd == 'optimize') {
+	let force = (ARGV[1] == '--force');
+	let r = run_optimize(force ? '手动触发择优测速' : '自动触发择优测速', force);
+	print(sprintf('%J\n', r));
+	exit(r.ok ? 0 : 1);
+} else if (cmd == 'unlock') {
+	let reason = ARGV[1] ?? '手动取消锁定';
+	let st = do_unlock(reason, false);
+	print(sprintf('%J\n', { ok: true, state: st }));
+} else if (cmd == 'set-config') {
+	let raw = ARGV[1] ?? fs.stdin.read('all') ?? '{}';
+	let p = {};
+	try { p = json(raw); } catch (e) {}
+	let cfg = save_cfg(type(p) == 'object' ? p : {});
+	append_log(sprintf('配置已更新: enabled=%s auto_lock=%s min_gain=%d%% rsrp_drop=%ddB sinr_drop=%ddB',
+		cfg.enabled ? 'true' : 'false', cfg.auto_lock ? 'true' : 'false',
+		cfg.min_gain_pct, cfg.rsrp_drop_db, cfg.sinr_drop_db));
+	print(sprintf('%J\n', { ok: true, config: cfg }));
+} else if (cmd == 'logs') {
+	print(sprintf('%J\n', { ok: true, lines: get_logs() }));
+} else if (cmd == 'daemon') {
+	run_daemon();
+} else {
+	print('Usage: u60-cell-opt {status|optimize [--force]|unlock [reason]|set-config <json>|logs|daemon}\n');
+	exit(1);
+}
