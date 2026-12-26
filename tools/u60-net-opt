@@ -54,8 +54,10 @@ apply_rps_xps() {
 apply_sysctl() {
     sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || true
     sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || true
-    sysctl -w net.ipv4.tcp_rmem="4096 131072 6291456" >/dev/null 2>&1 || true
-    sysctl -w net.ipv4.tcp_wmem="4096 131072 16777216" >/dev/null 2>&1 || true
+    sysctl -w net.core.optmem_max=65536 >/dev/null 2>&1 || true
+    # Balanced 256KB default / 8MB ceiling: fast smooth ramp for multi-stream DL+UL without gNodeB bufferbloat
+    sysctl -w net.ipv4.tcp_rmem="4096 262144 8388608" >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_wmem="4096 262144 8388608" >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_ecn=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
@@ -63,6 +65,9 @@ apply_sysctl() {
     sysctl -w net.ipv4.tcp_early_retrans=3 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_notsent_lowat=16384 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_autocorking=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_pacing_ss_ratio=120 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_pacing_ca_ratio=110 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
     sysctl -w net.core.netdev_budget=600 >/dev/null 2>&1 || true
