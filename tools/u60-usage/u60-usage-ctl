@@ -193,6 +193,8 @@ function parse_billing_text(full_text) {
 	norm = replace(norm, /，/g, ',');
 	norm = replace(norm, /；/g, ';');
 	norm = replace(norm, /。/g, '\n');
+	// Strip leading "(1/5)" multipart SMS tags
+	norm = replace(norm, /\([0-9]+\/[0-9]+\)/g, '');
 
 	// 1. Balance (元)
 	let mb = match(norm, /(可用余额|话费余额|当前余额|账户余额|余额)[^0-9-]{0,12}(-?[0-9]+(\.[0-9]+)?)元/);
@@ -216,21 +218,33 @@ function parse_billing_text(full_text) {
 	let g_rem_sum = 0, g_rem_hit = false;
 	let d_used_sum = 0, d_used_hit = false;
 	let d_rem_sum = 0, d_rem_hit = false;
-	let any_used_sum = 0, any_used_hit = false;
-	let any_rem_sum = 0, any_rem_hit = false;
+	let sum_total_mb = -1, sum_used_mb = -1, sum_rem_mb = -1;
+	let seen_bundle = {};
+	let saw_numbered_bundles = false;
 
 	for (let raw_l in lines) {
 		let l = trim(raw_l);
-		if (l == '') continue;
+		if (l == '' || substr(l, 0, 3) == '---') continue;
 
 		// Skip promotional / out-of-bundle rate-rule clauses
 		if (index(l, '套外超出') >= 0 || index(l, '按照') >= 0 || index(l, '预约人工') >= 0) continue;
 
 		let is_voice = (index(l, '语音') >= 0 || index(l, '通话') >= 0 || index(l, '主叫') >= 0);
 		let is_data = (index(l, '流量') >= 0);
-		let is_dir = (index(l, '定向') >= 0 || index(l, '专属') >= 0 || index(l, '免流') >= 0 || index(l, '咪咕') >= 0 || index(l, '抖音') >= 0 || index(l, '云盘') >= 0);
+		let is_dir = (index(l, '定向') >= 0 || index(l, '专属') >= 0 || index(l, '免流') >= 0 || index(l, '咪咕') >= 0 || index(l, '抖音') >= 0 || index(l, '云盘') >= 0 || index(l, '云手机') >= 0);
 		let is_gen = (index(l, '通用') >= 0 || index(l, '国内') >= 0 || index(l, '全国') >= 0 || index(l, '结转') >= 0);
 		let is_summary = (index(l, '合计') >= 0 || index(l, '共计') >= 0 || index(l, '总计') >= 0);
+
+		// Capture official summary totals (e.g. "合计1035264.00MB(...),已使用227810.36MB,剩余807453.64MB")
+		if (is_data && is_summary) {
+			let st_m = match(l, /(合计|共计|总计)[^0-9]{0,6}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
+			let su_m = match(l, /(已使用|已用)[^0-9]{0,8}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
+			let sr_m = match(l, /(剩余|可用|还剩)[^0-9]{0,8}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
+			if (st_m) { let v = to_mb(st_m[2], st_m[4]); if (v > sum_total_mb) sum_total_mb = v; }
+			if (su_m) { let v = to_mb(su_m[2], su_m[4]); if (v > sum_used_mb) sum_used_mb = v; }
+			if (sr_m) { let v = to_mb(sr_m[2], sr_m[4]); if (v > sum_rem_mb) sum_rem_mb = v; }
+			continue;
+		}
 
 		if (is_voice && !is_summary) {
 			let vt = match(l, /(共|总额|含)[^0-9]{0,8}([0-9]+)分钟/);
@@ -250,30 +264,36 @@ function parse_billing_text(full_text) {
 			}
 		}
 
-		if (is_data && !is_summary) {
-			// Support both "共X MB,剩余Y MB" (Jiangxi CMCC) and "已用X,剩余Y"
+		if (is_data) {
+			// Deduplicate numbered itemized bundles (e.g. "其中:1、..." or "14、...")
+			let bm = match(l, /(^|其中:)([0-9]+)、/);
+			if (bm) {
+				let bid = bm[2];
+				saw_numbered_bundles = true;
+				if (seen_bundle[bid]) continue;
+				seen_bundle[bid] = true;
+			} else if (saw_numbered_bundles) {
+				// Skip unnumbered tail fragments produced by partial NV SMS slots
+				continue;
+			}
+
 			let dt = match(l, /(共|总额|总流量)[^0-9]{0,8}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
 			let du = match(l, /(已使用|已用)[^0-9]{0,10}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
 			let dr = match(l, /(剩余|可用|还剩)[^0-9]{0,10}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
 
-			let mb_u = -1;
-			let mb_r = -1;
-			if (du) mb_u = to_mb(du[2], du[4]);
-			if (dr) mb_r = to_mb(dr[2], dr[4]);
-			if (mb_u < 0 && dt && mb_r >= 0) {
-				let mb_t = to_mb(dt[2], dt[4]);
-				if (mb_t >= 0) mb_u = (mb_t > mb_r) ? (mb_t - mb_r) : 0;
+			let mb_t = dt ? to_mb(dt[2], dt[4]) : -1;
+			let mb_u = du ? to_mb(du[2], du[4]) : -1;
+			let mb_r = dr ? to_mb(dr[2], dr[4]) : -1;
+			if (mb_u < 0 && mb_t >= 0 && mb_r >= 0) {
+				mb_u = (mb_t > mb_r) ? (mb_t - mb_r) : 0;
 			}
 
-			if (mb_u >= 0) {
-				if (is_dir) { d_used_sum += mb_u; d_used_hit = true; }
-				else if (is_gen) { g_used_sum += mb_u; g_used_hit = true; }
-				else { any_used_sum += mb_u; any_used_hit = true; }
-			}
-			if (mb_r >= 0) {
-				if (is_dir) { d_rem_sum += mb_r; d_rem_hit = true; }
-				else if (is_gen) { g_rem_sum += mb_r; g_rem_hit = true; }
-				else { any_rem_sum += mb_r; any_rem_hit = true; }
+			if (is_dir) {
+				if (mb_u >= 0) { d_used_sum += mb_u; d_used_hit = true; }
+				if (mb_r >= 0) { d_rem_sum += mb_r; d_rem_hit = true; }
+			} else if (is_gen) {
+				if (mb_u >= 0) { g_used_sum += mb_u; g_used_hit = true; }
+				if (mb_r >= 0) { g_rem_sum += mb_r; g_rem_hit = true; }
 			}
 		}
 	}
@@ -281,14 +301,34 @@ function parse_billing_text(full_text) {
 	if (v_used_hit) { res.voice_used = v_used_sum; res.has_quota = true; }
 	if (v_rem_hit)  { res.voice_rem = v_rem_sum;   res.has_quota = true; }
 
-	if (g_used_hit) { res.gen_used_mb = g_used_sum; res.has_quota = true; }
-	else if (any_used_hit) { res.gen_used_mb = any_used_sum; res.has_quota = true; }
-
-	if (g_rem_hit) { res.gen_rem_mb = g_rem_sum; res.has_quota = true; }
-	else if (any_rem_hit) { res.gen_rem_mb = any_rem_sum; res.has_quota = true; }
-
 	if (d_used_hit) { res.dir_used_mb = d_used_sum; res.has_quota = true; }
 	if (d_rem_hit)  { res.dir_rem_mb = d_rem_sum;   res.has_quota = true; }
+
+	// Reconcile general data cleanly from official summary - directional when summary is present
+	// (immune to partial truncated SMS slots inside itemized lists!)
+	if (sum_used_mb >= 0 && d_used_hit && sum_used_mb >= d_used_sum - 0.1) {
+		let gr_u = sum_used_mb - d_used_sum;
+		res.gen_used_mb = gr_u > 0 ? gr_u : 0;
+		res.has_quota = true;
+	} else if (g_used_hit) {
+		res.gen_used_mb = g_used_sum;
+		res.has_quota = true;
+	} else if (sum_used_mb >= 0 && !d_used_hit) {
+		res.gen_used_mb = sum_used_mb;
+		res.has_quota = true;
+	}
+
+	if (sum_rem_mb >= 0 && d_rem_hit && sum_rem_mb >= d_rem_sum - 0.1) {
+		let gr_r = sum_rem_mb - d_rem_sum;
+		res.gen_rem_mb = gr_r > 0 ? gr_r : 0;
+		res.has_quota = true;
+	} else if (g_rem_hit) {
+		res.gen_rem_mb = g_rem_sum;
+		res.has_quota = true;
+	} else if (sum_rem_mb >= 0 && !d_rem_hit) {
+		res.gen_rem_mb = sum_rem_mb;
+		res.has_quota = true;
+	}
 
 	return res;
 }
