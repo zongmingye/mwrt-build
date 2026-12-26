@@ -281,6 +281,18 @@ if ip link show dev wlan2 2>/dev/null | grep -q "UP" && pidof hostapd >/dev/null
 else
     warn "wlan2 AP down or hostapd not running"
 fi
+W_M2U=$(cat /sys/class/net/wlan2/brport/multicast_to_unicast 2>/dev/null || echo 0)
+if [ -f /var/run/hostapd-u60/wlan2.conf ] && \
+   grep -q "^uapsd_advertisement_enabled=0$" /var/run/hostapd-u60/wlan2.conf && \
+   grep -q "^he_twt_responder=0$" /var/run/hostapd-u60/wlan2.conf && \
+   grep -q "^he_bss_color=1$" /var/run/hostapd-u60/wlan2.conf && \
+   grep -q "^disassoc_low_ack=0$" /var/run/hostapd-u60/wlan2.conf && \
+   grep -q "^ap_max_inactivity=300$" /var/run/hostapd-u60/wlan2.conf && \
+   [ "$W_M2U" = "1" ]; then
+    ok "Wi-Fi 7 low-latency tuning active (U-APSD=0, TWT=0, bss_color=1, low_ack=0, inact=300, m2u=1)"
+else
+    warn "Wi-Fi 7 low-latency tuning incomplete (m2u=${W_M2U:-0})"
+fi
 if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "bbr" ] && \
    [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "10485760" ] && \
    [ "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')" = "4194304" ] && \

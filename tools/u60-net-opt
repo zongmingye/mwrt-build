@@ -83,8 +83,19 @@ apply_cpufreq() {
     done
 }
 
+apply_wifi_lowlat() {
+    local iface
+    for iface in wlan2 wlan0; do
+        [ -w "/sys/class/net/$iface/brport/multicast_to_unicast" ] && \
+            echo 1 > "/sys/class/net/$iface/brport/multicast_to_unicast" 2>/dev/null || true
+        command -v iw >/dev/null 2>&1 && [ -d "/sys/class/net/$iface" ] && \
+            iw dev "$iface" set power_save off 2>/dev/null || true
+    done
+}
+
 apply_irq_affinity
 apply_rps_xps
 apply_sysctl
 apply_cpufreq
+apply_wifi_lowlat
 exit 0

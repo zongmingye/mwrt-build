@@ -208,6 +208,7 @@ jobs:
           cp ../self/tools/u60-usage/u60-usage-ctl rootfs-overlay/usr/sbin/u60-usage-ctl
           cp ../self/tools/u60-net-opt rootfs-overlay/usr/sbin/u60-net-opt
           cp ../self/tools/u60-self-test.sh rootfs-overlay/usr/sbin/u60-self-test
+          python3 ../self/tools/patch-u60-wifi-lowlat.py rootfs-overlay/usr/sbin/u60-wifi-mgr rootfs-overlay/usr/libexec/u60-wifi-hapd.sh
           cp ../self/tools/u60-cell-opt/u60-cell-opt rootfs-overlay/usr/sbin/u60-cell-opt
           cp ../self/tools/u60-cell-opt/u60.cellopt rootfs-overlay/usr/libexec/rpcd/u60.cellopt
           cp ../self/tools/u60-cell-opt/luci-app-u60-cellopt.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-cellopt.json
