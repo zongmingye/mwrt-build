@@ -60,18 +60,37 @@ function buildSparklineSvg(samples) {
 	}
 	var maxV = 100;
 	for (var i = 0; i < samples.length; i++) {
-		if (samples[i][1] > maxV) maxV = samples[i][1];
-		if (samples[i][2] > maxV) maxV = samples[i][2];
+		var vDl = samples[i][1], vUl = samples[i][2];
+		if (vDl != null && vDl > maxV) maxV = vDl;
+		if (vUl != null && vUl > maxV) maxV = vUl;
 	}
 	maxV = Math.ceil(maxV / 100) * 100;
 	var n = samples.length;
-	var dlPts = [], ulPts = [];
-	for (var i = 0; i < n; i++) {
-		var x = PL + (i / (n - 1)) * iw;
-		var yDl = PT + ih - (Math.min(samples[i][1], maxV) / maxV) * ih;
-		var yUl = PT + ih - (Math.min(samples[i][2], maxV) / maxV) * ih;
-		dlPts.push(x.toFixed(1) + ',' + yDl.toFixed(1));
-		ulPts.push(x.toFixed(1) + ',' + yUl.toFixed(1));
+	function buildSeriesSvg(idx, color) {
+		var segs = [];
+		var cur = [];
+		for (var i = 0; i < n; i++) {
+			var v = samples[i][idx];
+			if (v == null || isNaN(v)) {
+				if (cur.length) { segs.push(cur); cur = []; }
+				continue;
+			}
+			var x = PL + (i / (n - 1)) * iw;
+			var y = PT + ih - (Math.min(Math.max(Number(v), 0), maxV) / maxV) * ih;
+			cur.push([x, y]);
+		}
+		if (cur.length) segs.push(cur);
+		var out = '';
+		for (var s = 0; s < segs.length; s++) {
+			var seg = segs[s];
+			if (seg.length === 1) {
+				out += '<circle cx="' + seg[0][0].toFixed(1) + '" cy="' + seg[0][1].toFixed(1) + '" r="3" fill="' + color + '"/>';
+			} else {
+				var pts = seg.map(function(p) { return p[0].toFixed(1) + ',' + p[1].toFixed(1); }).join(' ');
+				out += '<polyline fill="none" stroke="' + color + '" stroke-width="2.2" points="' + pts + '"/>';
+			}
+		}
+		return out;
 	}
 	var grid = '';
 	[0, 0.5, 1].forEach(function(f) {
@@ -82,8 +101,8 @@ function buildSparklineSvg(samples) {
 	});
 	return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:130px;display:block;">' +
 		grid +
-		'<polyline fill="none" stroke="#0ea5e9" stroke-width="2.2" points="' + dlPts.join(' ') + '"/>' +
-		'<polyline fill="none" stroke="#10b981" stroke-width="2.2" points="' + ulPts.join(' ') + '"/>' +
+		buildSeriesSvg(1, '#0ea5e9') +
+		buildSeriesSvg(2, '#10b981') +
 		'<text x="' + PL + '" y="' + (H - 4) + '" fill="#94a3b8" font-size="10">-' + n + 's</text>' +
 		'<text x="' + (W - PR) + '" y="' + (H - 4) + '" text-anchor="end" fill="#94a3b8" font-size="10">现在 (Mbps)</text>' +
 		'</svg>';
@@ -138,11 +157,11 @@ return view.extend({
 		var srvPort = st.server_port || 5201;
 
 		var style = E('style', {}, [
-			'.u60-ipf-wrap { max-width: 1040px; }',
+			'.u60-ipf-wrap { max-width: 1040px; width: 100%; box-sizing: border-box; }',
 			'.u60-ipf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-bottom: 16px; }',
-			'.u60-ipf-card { background: var(--background-color-high, #fff); border: 1px solid var(--border-color-medium, #e2e8f0); border-radius: 12px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }',
+			'.u60-ipf-card { background: var(--background-color-high, #fff); border: 1px solid var(--border-color-medium, #e2e8f0); border-radius: 12px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); box-sizing: border-box; }',
 			'.u60-ipf-gauge { position: relative; overflow: hidden; }',
-			'.u60-ipf-label { font-size: 13px; font-weight: 600; opacity: 0.78; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }',
+			'.u60-ipf-label { font-size: 13px; font-weight: 600; opacity: 0.78; margin-bottom: 6px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }',
 			'.u60-ipf-val { font-size: 38px; font-weight: 700; line-height: 1.15; letter-spacing: -0.5px; font-variant-numeric: tabular-nums; }',
 			'.u60-ipf-unit { font-size: 14px; font-weight: 500; opacity: 0.65; margin-left: 6px; }',
 			'.u60-ipf-dl { color: #0ea5e9; }',
@@ -358,8 +377,13 @@ return view.extend({
 			elMetaRetr.textContent = '重传: ' + (live.retrans || 0);
 			elMetaDrop.textContent = '断流(<1M): ' + (live.drop_cnt || 0);
 			elMetaDrop.style.color = (live.drop_cnt > 0) ? '#ef4444' : '';
-			elContStats.textContent = '下行 均/低: ' + fmtRate(live.down_avg) + ' / ' + fmtRate(live.down_min) +
-				' · 上行 均/低: ' + fmtRate(live.up_avg) + ' / ' + fmtRate(live.up_min) + ' Mbps';
+			var dlStats = (live.down_avg > 0 || live.down_peak > 0)
+				? (fmtRate(live.down_avg) + ' / ' + fmtRate(live.down_min))
+				: '-- / --';
+			var ulStats = (live.up_avg > 0 || live.up_peak > 0)
+				? (fmtRate(live.up_avg) + ' / ' + fmtRate(live.up_min))
+				: '-- / --';
+			elContStats.textContent = '下行 均/低: ' + dlStats + ' · 上行 均/低: ' + ulStats + ' Mbps';
 			elChartBox.innerHTML = buildSparklineSvg(live.samples || []);
 
 			if (live.error) {

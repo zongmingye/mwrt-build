@@ -54,6 +54,14 @@ function run_stream(cmd, mode, base_state, on_done) {
 		return null;
 	}
 
+	let init_samples = [];
+	if (type(base_state.samples) == 'array') {
+		for (let i = 0; i < length(base_state.samples); i++) {
+			let s = base_state.samples[i];
+			if (type(s) == 'array' && length(s) >= 3)
+				push(init_samples, [s[0], s[1], s[2]]);
+		}
+	}
 	let st = {
 		active: (mode == 'client'),
 		mode: mode,
@@ -69,16 +77,18 @@ function run_stream(cmd, mode, base_state, on_done) {
 		down_mbps: base_state.down_mbps ?? 0,
 		up_peak: base_state.up_peak ?? 0,
 		down_peak: base_state.down_peak ?? 0,
-		up_min: 0,
-		down_min: 0,
-		up_avg: 0,
-		down_avg: 0,
-		drop_cnt: 0,
-		samples: [],
+		up_min: base_state.up_min ?? 0,
+		down_min: base_state.down_min ?? 0,
+		up_avg: base_state.up_avg ?? 0,
+		down_avg: base_state.down_avg ?? 0,
+		drop_cnt: base_state.drop_cnt ?? 0,
+		samples: init_samples,
 		retrans: 0,
 		error: '',
 		updated_ts: time()
 	};
+	let overlay_ul = !!base_state.overlay_ul;
+	let ul_idx = 0;
 	let dl_sum = 0, dl_cnt = 0;
 	let ul_sum = 0, ul_cnt = 0;
 	write_json_atomic(LIVE_FILE, st);
@@ -184,8 +194,20 @@ function run_stream(cmd, mode, base_state, on_done) {
 			}
 
 			st.elapsed_s = round1(sum.end ?? st.elapsed_s);
-			push(st.samples, [st.elapsed_s, cur_dl >= 0 ? cur_dl : 0, cur_ul >= 0 ? cur_ul : 0]);
-			if (length(st.samples) > 60) st.samples = slice(st.samples, length(st.samples) - 60);
+			let dl_v = (cur_dl >= 0) ? cur_dl : null;
+			let ul_v = (cur_ul >= 0) ? cur_ul : null;
+			if (overlay_ul && ul_v != null && dl_v == null) {
+				if (ul_idx < length(st.samples)) {
+					st.samples[ul_idx][2] = ul_v;
+				} else {
+					push(st.samples, [st.elapsed_s, null, ul_v]);
+					if (length(st.samples) > 60) st.samples = slice(st.samples, length(st.samples) - 60);
+				}
+				ul_idx++;
+			} else {
+				push(st.samples, [st.elapsed_s, dl_v, ul_v]);
+				if (length(st.samples) > 60) st.samples = slice(st.samples, length(st.samples) - 60);
+			}
 			st.updated_ts = time();
 			write_json_atomic(LIVE_FILE, st);
 		} else if (ev == 'end') {
@@ -252,6 +274,14 @@ function run_stream(cmd, mode, base_state, on_done) {
 				peer_ip: st.peer_ip,
 				down_mbps: down_final,
 				up_mbps: up_final,
+				down_peak: st.down_peak,
+				down_avg: st.down_avg,
+				down_min: st.down_min,
+				up_peak: st.up_peak,
+				up_avg: st.up_avg,
+				up_min: st.up_min,
+				drop_cnt: st.drop_cnt,
+				samples: st.samples,
 				retrans: retr,
 				duration_s: dur
 			};
@@ -308,7 +338,14 @@ if (action == 'server') {
 			let r2 = run_stream(cmd_ul, 'client', {
 				direction: 'upload', phase: 'upload', peer_ip: target,
 				streams: parallel, duration: duration,
-				down_mbps: r1.down_mbps, down_peak: r1.down_mbps, reset_rates: false
+				down_mbps: r1.down_mbps,
+				down_peak: r1.down_peak ?? r1.down_mbps,
+				down_avg: r1.down_avg ?? 0,
+				down_min: r1.down_min ?? 0,
+				drop_cnt: r1.drop_cnt ?? 0,
+				samples: r1.samples ?? [],
+				overlay_ul: true,
+				reset_rates: false
 			}, null);
 
 			let combined = {
@@ -325,8 +362,14 @@ if (action == 'server') {
 			let cur = read_json_safe(LIVE_FILE, {});
 			cur.active = false;
 			cur.phase = 'done';
+			cur.direction = 'both';
 			cur.down_mbps = combined.down_mbps;
 			cur.up_mbps = combined.up_mbps;
+			cur.down_peak = r1.down_peak ?? r1.down_mbps;
+			cur.down_avg = r1.down_avg ?? 0;
+			cur.down_min = r1.down_min ?? 0;
+			cur.retrans = combined.retrans;
+			cur.elapsed_s = combined.duration_s;
 			cur.updated_ts = time();
 			write_json_atomic(LIVE_FILE, cur);
 		}
