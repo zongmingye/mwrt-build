@@ -144,7 +144,7 @@ fi
 # ------------------------------------------------------------------
 section "4/10" "Core Daemons, Timezone, Touchscreen & STK IPC"
 # ------------------------------------------------------------------
-for proc in u60-screen-ui u60-stk-cat u60-usb-headset u60-weather-ctl u60-modemd rmtfs diag-router; do
+for proc in u60-screen-ui u60-stk-cat u60-usb-headset u60-weather-ctl u60-cell-opt u60-modemd rmtfs diag-router; do
     if proc_running "$proc"; then
         ok "Daemon running: $proc"
     else
@@ -185,7 +185,7 @@ else
     fail "Touchscreen or LCD backlight driver missing"
 fi
 INIT_BAD=""
-for s in /etc/init.d/u60-screen /etc/init.d/u60-stk-cat /etc/init.d/u60-usb-headset /etc/init.d/u60-weather /etc/init.d/u60-net-opt; do
+for s in /etc/init.d/u60-screen /etc/init.d/u60-stk-cat /etc/init.d/u60-usb-headset /etc/init.d/u60-weather /etc/init.d/u60-net-opt /etc/init.d/u60-cell-opt; do
     [ -f "$s" ] && { sh -n "$s" 2>/dev/null || INIT_BAD="$INIT_BAD $s"; }
 done
 if [ -z "$INIT_BAD" ]; then
@@ -328,6 +328,12 @@ if [ -x /usr/bin/iperf3 ] && [ -f /www/luci-static/resources/view/u60/iperf.js ]
     ok "RPCD u60.iperf + iperf3 + LuCI view OK"
 else
     fail "RPCD u60.iperf or iperf3 failed"
+fi
+if [ -x /usr/sbin/u60-cell-opt ] && [ -f /www/luci-static/resources/view/u60/cellopt.js ] && \
+   ubus call u60.cellopt status 2>/dev/null | grep -q '"config":'; then
+    ok "RPCD u60.cellopt + u60-cell-opt + LuCI view OK"
+else
+    fail "RPCD u60.cellopt or u60-cell-opt failed"
 fi
 if [ -x /usr/bin/tcpdump-full ] && [ -x /usr/bin/u60-ims-tap ] && [ -x /www/cgi-bin/u60-pcap-dl ] && \
    ubus call u60.pcap status 2>/dev/null | grep -q '"tmp_free_mb"'; then
