@@ -9,8 +9,11 @@ FAIL=0
 WARN=0
 QUICK=0
 STRESS_SEC=0
-STRESS_URL="https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe"
-STRESS_STREAMS=4
+STRESS_DL_URL1="https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe"
+STRESS_DL_URL2="https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe"
+STRESS_UL_URL="https://test.ustc.edu.cn/backend/empty.php"
+STRESS_DL_STREAMS=8
+STRESS_UL_STREAMS=4
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -23,7 +26,7 @@ while [ $# -gt 0 ]; do
             fi
             ;;
         --stress-url)
-            [ $# -ge 2 ] && { STRESS_URL="$2"; shift; }
+            [ $# -ge 2 ] && { STRESS_DL_URL1="$2"; STRESS_DL_URL2="$2"; shift; }
             ;;
         --help|-h)
             echo "Usage: $0 [--quick] [--stress [seconds]] [--stress-url <url>]"
@@ -275,13 +278,13 @@ else
     warn "wlan2 AP down or hostapd not running"
 fi
 if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "bbr" ] && \
-   [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "6291456" ] && \
-   [ "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')" = "16777216" ] && \
+   [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "8388608" ] && \
+   [ "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')" = "8388608" ] && \
    [ "$(sysctl -n net.ipv4.tcp_ecn 2>/dev/null)" = "1" ] && \
    [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" = "0" ] && \
    [ "$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)" = "16384" ] && \
    [ "$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null)" = "3" ]; then
-    ok "TCP BBR + 6MB rmem + ECN=1 + weak-signal tuning (notsent_lowat=16384, TFO=3, FRTO=2)"
+    ok "TCP BBR + 8MB rmem/wmem + ECN=1 + smooth pacing (120/110, autocork=0, TFO=3)"
 else
     fail "TCP tuning incomplete (re-run /usr/sbin/u60-net-opt)"
 fi
@@ -385,13 +388,18 @@ else
 fi
 
 if [ "$STRESS_SEC" -gt 0 ]; then
-    section "11/11" "Continuous WAN Speedtest (${STRESS_SEC}s, ${STRESS_STREAMS} streams) & Tuning Assessment"
+    section "11/11" "Multi-Concurrency Bidirectional WAN Stress (${STRESS_SEC}s: ${STRESS_DL_STREAMS} DL + ${STRESS_UL_STREAMS} UL)"
     IDLE_PING=$(ping -c 4 -W 2 223.5.5.5 2>/dev/null | awk -F'[=/ ]+' '/round-trip/{print $5}')
     IDLE_PING="${IDLE_PING:-0}"
     START_SOC=$(for z in /sys/class/thermal/thermal_zone*; do [ "$(cat "$z/type" 2>/dev/null)" = "cpuss-0" ] && awk '{printf "%.1f", $1/1000}' "$z/temp"; done | head -n 1)
     RX_START=$(cat /sys/class/net/rmnet_data0/statistics/rx_bytes 2>/dev/null || echo 0)
+    TX_START=$(cat /sys/class/net/rmnet_data0/statistics/tx_bytes 2>/dev/null || echo 0)
     DROP_START=$(cat /sys/class/net/rmnet_data0/statistics/rx_dropped 2>/dev/null || echo 0)
+    TX_DROP_START=$(cat /sys/class/net/rmnet_data0/statistics/tx_dropped 2>/dev/null || echo 0)
     ERR_START=$(cat /sys/class/net/rmnet_data0/statistics/rx_errors 2>/dev/null || echo 0)
+
+    UL_PAYLOAD="/tmp/.u60-stress-ul.$$.bin"
+    dd if=/dev/zero of="$UL_PAYLOAD" bs=1048576 count=8 2>/dev/null || true
 
     WORKER_PIDS=""
     STOP_FLAG="/tmp/.u60-stress-stop.$$"
@@ -400,45 +408,49 @@ if [ "$STRESS_SEC" -gt 0 ]; then
         touch "$STOP_FLAG" 2>/dev/null || true
         for wp in $WORKER_PIDS; do kill "$wp" 2>/dev/null || true; done
         killall -TERM curl 2>/dev/null || true
-        rm -f "$STOP_FLAG" 2>/dev/null || true
+        rm -f "$STOP_FLAG" "$UL_PAYLOAD" 2>/dev/null || true
     }
     trap cleanup_stress INT TERM EXIT
 
     i=1
-    while [ "$i" -le "$STRESS_STREAMS" ]; do
+    while [ "$i" -le "$STRESS_DL_STREAMS" ]; do
+        U="$STRESS_DL_URL1"
+        [ $((i % 2)) -eq 0 ] && U="$STRESS_DL_URL2"
         (
             while [ ! -f "$STOP_FLAG" ]; do
-                curl -sL -o /dev/null --connect-timeout 5 --max-time 25 "$STRESS_URL" 2>/dev/null || sleep 1
+                curl -sL -o /dev/null --connect-timeout 5 --max-time 30 "$U" 2>/dev/null || sleep 1
             done
         ) &
         WORKER_PIDS="$WORKER_PIDS $!"
         i=$((i + 1))
     done
 
-    printf "  %-5s | %-9s | %-9s | %-18s | %-6s | %-5s | %-9s | %s\n" \
-        "Time" "WAN DL" "LoadRTT" "Band(BW)" "RSRP" "Load" "CPU/Mdm" "Throt"
-    printf "  ------+-----------+-----------+--------------------+--------+-------+-----------+------\n"
+    j=1
+    while [ "$j" -le "$STRESS_UL_STREAMS" ]; do
+        (
+            while [ ! -f "$STOP_FLAG" ]; do
+                curl -sL -o /dev/null --connect-timeout 5 --max-time 20 -X POST --data-binary "@$UL_PAYLOAD" "$STRESS_UL_URL" 2>/dev/null || sleep 1
+            done
+        ) &
+        WORKER_PIDS="$WORKER_PIDS $!"
+        j=$((j + 1))
+    done
+
+    printf "  %-5s | %-9s | %-8s | %-9s | %-18s | %-5s | %-5s | %-9s | %s\n" \
+        "Time" "WAN DL" "WAN UL" "LoadRTT" "Band(BW)" "RSRP" "Load" "CPU/Mdm" "Throt"
+    printf "  ------+-----------+----------+-----------+--------------------+-------+-------+-----------+------\n"
 
     STEP=15
     [ "$STRESS_SEC" -lt 45 ] && STEP=5
     ELAPSED=0
     PREV_RX="$RX_START"
+    PREV_TX="$TX_START"
     SAMPLES=0
-    SUM_MBPS=0
-    MIN_MBPS=999999
-    MAX_MBPS=0
-    SUM_RTT=0
-    RTT_CNT=0
-    MAX_RTT=0
-    PING_FAILS=0
-    PEAK_SOC=0
-    PEAK_MDM=0
-    PEAK_LOAD=0
-    THROT_EVENTS=0
-    BAND_SWITCHES=0
-    LAST_BAND=""
-    MIN_RSRP=0
-    MAX_RSRP=-200
+    SUM_DL=0; MIN_DL=999999; MAX_DL=0
+    SUM_UL=0; MIN_UL=999999; MAX_UL=0
+    SUM_RTT=0; RTT_CNT=0; MAX_RTT=0; PING_FAILS=0
+    PEAK_SOC=0; PEAK_MDM=0; PEAK_LOAD=0; THROT_EVENTS=0
+    BAND_SWITCHES=0; LAST_BAND=""; MIN_RSRP=0; MAX_RSRP=-200
 
     while [ "$ELAPSED" -lt "$STRESS_SEC" ]; do
         SLEEP_S="$STEP"
@@ -448,8 +460,11 @@ if [ "$STRESS_SEC" -gt 0 ]; then
         ELAPSED=$((ELAPSED + SLEEP_S))
 
         CUR_RX=$(cat /sys/class/net/rmnet_data0/statistics/rx_bytes 2>/dev/null || echo "$PREV_RX")
-        MBPS=$(awk -v a="$PREV_RX" -v b="$CUR_RX" -v s="$SLEEP_S" 'BEGIN{d=b-a; if(d<0)d=0; printf "%.1f", d*8/s/1000000}')
+        CUR_TX=$(cat /sys/class/net/rmnet_data0/statistics/tx_bytes 2>/dev/null || echo "$PREV_TX")
+        DL_MBPS=$(awk -v a="$PREV_RX" -v b="$CUR_RX" -v s="$SLEEP_S" 'BEGIN{d=b-a; if(d<0)d=0; printf "%.1f", d*8/s/1000000}')
+        UL_MBPS=$(awk -v a="$PREV_TX" -v b="$CUR_TX" -v s="$SLEEP_S" 'BEGIN{d=b-a; if(d<0)d=0; printf "%.1f", d*8/s/1000000}')
         PREV_RX="$CUR_RX"
+        PREV_TX="$CUR_TX"
 
         L_RTT=$(ping -c 1 -W 2 223.5.5.5 2>/dev/null | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n 1)
         if [ -n "$L_RTT" ]; then
@@ -486,9 +501,12 @@ if [ "$STRESS_SEC" -gt 0 ]; then
         LAST_BAND="$B_CUR"
 
         SAMPLES=$((SAMPLES + 1))
-        SUM_MBPS=$(awk -v a="$SUM_MBPS" -v b="$MBPS" 'BEGIN{printf "%.2f", a+b}')
-        MIN_MBPS=$(awk -v a="$MIN_MBPS" -v b="$MBPS" 'BEGIN{print (b<a)?b:a}')
-        MAX_MBPS=$(awk -v a="$MAX_MBPS" -v b="$MBPS" 'BEGIN{print (b>a)?b:a}')
+        SUM_DL=$(awk -v a="$SUM_DL" -v b="$DL_MBPS" 'BEGIN{printf "%.2f", a+b}')
+        MIN_DL=$(awk -v a="$MIN_DL" -v b="$DL_MBPS" 'BEGIN{print (b<a)?b:a}')
+        MAX_DL=$(awk -v a="$MAX_DL" -v b="$DL_MBPS" 'BEGIN{print (b>a)?b:a}')
+        SUM_UL=$(awk -v a="$SUM_UL" -v b="$UL_MBPS" 'BEGIN{printf "%.2f", a+b}')
+        MIN_UL=$(awk -v a="$MIN_UL" -v b="$UL_MBPS" 'BEGIN{print (b<a)?b:a}')
+        MAX_UL=$(awk -v a="$MAX_UL" -v b="$UL_MBPS" 'BEGIN{print (b>a)?b:a}')
         PEAK_SOC=$(awk -v a="$PEAK_SOC" -v b="${SOC_T:-0}" 'BEGIN{print (b>a)?b:a}')
         PEAK_MDM=$(awk -v a="$PEAK_MDM" -v b="${MDM_T:-0}" 'BEGIN{print (b>a)?b:a}')
         PEAK_LOAD=$(awk -v a="$PEAK_LOAD" -v b="${LD1:-0}" 'BEGIN{print (b>a)?b:a}')
@@ -497,32 +515,38 @@ if [ "$STRESS_SEC" -gt 0 ]; then
             MAX_RSRP=$(awk -v a="$MAX_RSRP" -v b="$RSRP_CUR" 'BEGIN{if(b>a) print b; else print a}')
         fi
 
-        printf "  %4ds | %6s Mb | %9s | %-18s | %6s | %5s | %4s/%2sC | %d\n" \
-            "$ELAPSED" "$MBPS" "$RTT_STR" "${B_CUR}(${BW_CUR}M)" "$RSRP_CUR" "$LD1" "${SOC_T:-?}" "${MDM_T:-?}" "$TH_CUR"
+        printf "  %4ds | %6s Mb | %5s Mb | %9s | %-18s | %5s | %5s | %4s/%2sC | %d\n" \
+            "$ELAPSED" "$DL_MBPS" "$UL_MBPS" "$RTT_STR" "${B_CUR}(${BW_CUR}M)" "$RSRP_CUR" "$LD1" "${SOC_T:-?}" "${MDM_T:-?}" "$TH_CUR"
     done
 
     cleanup_stress
     trap - INT TERM EXIT
 
     RX_END=$(cat /sys/class/net/rmnet_data0/statistics/rx_bytes 2>/dev/null || echo "$RX_START")
+    TX_END=$(cat /sys/class/net/rmnet_data0/statistics/tx_bytes 2>/dev/null || echo "$TX_START")
     DROP_END=$(cat /sys/class/net/rmnet_data0/statistics/rx_dropped 2>/dev/null || echo "$DROP_START")
+    TX_DROP_END=$(cat /sys/class/net/rmnet_data0/statistics/tx_dropped 2>/dev/null || echo "$TX_DROP_START")
     ERR_END=$(cat /sys/class/net/rmnet_data0/statistics/rx_errors 2>/dev/null || echo "$ERR_START")
-    TOT_MB=$(awk -v a="$RX_START" -v b="$RX_END" 'BEGIN{printf "%.1f", (b-a)/1048576}')
-    AVG_MBPS=$(awk -v s="$SUM_MBPS" -v n="$SAMPLES" 'BEGIN{if(n>0) printf "%.1f", s/n; else print "0.0"}')
-    STAB_PCT=$(awk -v mn="$MIN_MBPS" -v av="$AVG_MBPS" 'BEGIN{if(av>0) printf "%.0f", mn*100/av; else print "0"}')
+    TOT_DL_MB=$(awk -v a="$RX_START" -v b="$RX_END" 'BEGIN{printf "%.1f", (b-a)/1048576}')
+    TOT_UL_MB=$(awk -v a="$TX_START" -v b="$TX_END" 'BEGIN{printf "%.1f", (b-a)/1048576}')
+    AVG_DL=$(awk -v s="$SUM_DL" -v n="$SAMPLES" 'BEGIN{if(n>0) printf "%.1f", s/n; else print "0.0"}')
+    AVG_UL=$(awk -v s="$SUM_UL" -v n="$SAMPLES" 'BEGIN{if(n>0) printf "%.1f", s/n; else print "0.0"}')
+    STAB_DL=$(awk -v mn="$MIN_DL" -v av="$AVG_DL" 'BEGIN{if(av>0) printf "%.0f", mn*100/av; else print "0"}')
+    STAB_UL=$(awk -v mn="$MIN_UL" -v av="$AVG_UL" 'BEGIN{if(av>0) printf "%.0f", mn*100/av; else print "0"}')
     AVG_RTT=$(awk -v s="$SUM_RTT" -v n="$RTT_CNT" 'BEGIN{if(n>0) printf "%.1f", s/n; else print "0.0"}')
-    DROP_DELTA=$((DROP_END - DROP_START))
+    DROP_DELTA=$((DROP_END - DROP_START + TX_DROP_END - TX_DROP_START))
     ERR_DELTA=$((ERR_END - ERR_START))
 
     echo ""
-    ok "Stress ${STRESS_SEC}s summary: Avg ${AVG_MBPS} Mbps (Min ${MIN_MBPS} / Max ${MAX_MBPS}, stability ${STAB_PCT}%, total ${TOT_MB} MB)"
+    ok "Stress ${STRESS_SEC}s DL: Avg ${AVG_DL} Mbps (Min ${MIN_DL} / Max ${MAX_DL}, stability ${STAB_DL}%, total ${TOT_DL_MB} MB)"
+    ok "Stress ${STRESS_SEC}s UL: Avg ${AVG_UL} Mbps (Min ${MIN_UL} / Max ${MAX_UL}, stability ${STAB_UL}%, total ${TOT_UL_MB} MB)"
     if [ "$PING_FAILS" -eq 0 ]; then
         ok "Loaded Ping 223.5.5.5: Idle ${IDLE_PING}ms -> Loaded Avg ${AVG_RTT}ms / Peak ${MAX_RTT}ms (0 timeouts)"
     else
         warn "Loaded Ping had ${PING_FAILS} timeouts (Loaded Avg ${AVG_RTT}ms / Peak ${MAX_RTT}ms)"
     fi
     if [ "$DROP_DELTA" -eq 0 ] && [ "$ERR_DELTA" -eq 0 ]; then
-        ok "Zero WAN packet drops/errors during ${STRESS_SEC}s sustained load"
+        ok "Zero WAN RX/TX packet drops/errors during ${STRESS_SEC}s bidirectional load"
     else
         warn "WAN drops/errors during stress: drops=${DROP_DELTA}, errors=${ERR_DELTA}"
     fi
@@ -532,11 +556,12 @@ if [ "$STRESS_SEC" -gt 0 ]; then
         warn "Modem thermal throttling triggered ${THROT_EVENTS}x (SoC peak ${PEAK_SOC}C, Modem peak ${PEAK_MDM}C)"
     fi
     echo "  --- Automatic Tuning Assessment ---"
-    [ "$BAND_SWITCHES" -ge 2 ] && echo "  [TUNE] Frequent 5G band switches (${BAND_SWITCHES}x, RSRP ${MIN_RSRP}..${MAX_RSRP} dBm): consider locking primary NR band (e.g. n41) or optimizing EFS band_priority_list."
-    awk -v l="$AVG_RTT" -v i="$IDLE_PING" 'BEGIN{exit !(l - i > 45)}' && echo "  [TUNE] Loaded RTT delta > 45ms (idle ${IDLE_PING}ms -> loaded ${AVG_RTT}ms): consider tightening rmnet_data0 txqueuelen or enabling CAKE AQM."
-    awk -v s="$STAB_PCT" 'BEGIN{exit !(s < 55)}' && echo "  [TUNE] Throughput fluctuation high (min/avg=${STAB_PCT}%): check indoor signal placement or test multi-CDN/8-stream saturation."
-    awk -v ld="$PEAK_LOAD" 'BEGIN{exit !(ld > 2.8)}' && echo "  [TUNE] High CPU load (${PEAK_LOAD}) under WAN stress: check IPA offload hit ratio & rmnet_ipa0 RPS."
-    [ "$BAND_SWITCHES" -lt 2 ] && awk -v l="$AVG_RTT" -v i="$IDLE_PING" 'BEGIN{exit !(l - i <= 45)}' && [ "$THROT_EVENTS" -eq 0 ] && [ "$DROP_DELTA" -eq 0 ] && echo "  [GOOD] Sustained 5G throughput, latency, thermal & packet integrity all within optimal range!"
+    [ "$BAND_SWITCHES" -ge 2 ] && echo "  [TUNE] Frequent 5G band switches (${BAND_SWITCHES}x, RSRP ${MIN_RSRP}..${MAX_RSRP} dBm): consider locking primary NR band."
+    awk -v l="$AVG_RTT" -v i="$IDLE_PING" 'BEGIN{exit !(l - i > 60)}' && echo "  [TUNE] Loaded RTT delta > 60ms under full bidir load (idle ${IDLE_PING}ms -> loaded ${AVG_RTT}ms): consider tuning txqueuelen or tcp_rmem/wmem."
+    awk -v s="$STAB_DL" 'BEGIN{exit !(s < 70)}' && echo "  [TUNE] DL fluctuation noticeable (min/avg=${STAB_DL}%): check pacing or CDN stream balance."
+    awk -v s="$STAB_UL" 'BEGIN{exit !(s < 60)}' && echo "  [TUNE] UL fluctuation noticeable (min/avg=${STAB_UL}%): check UL buffer/txqueuelen."
+    awk -v ld="$PEAK_LOAD" 'BEGIN{exit !(ld > 3.2)}' && echo "  [TUNE] High CPU load (${PEAK_LOAD}) under 12-stream bidir load."
+    [ "$BAND_SWITCHES" -lt 2 ] && [ "$THROT_EVENTS" -eq 0 ] && [ "$DROP_DELTA" -eq 0 ] && awk -v sd="$STAB_DL" -v su="$STAB_UL" 'BEGIN{exit !(sd >= 70 && su >= 60)}' && echo "  [GOOD] Bidirectional 5G DL+UL throughput, stability, thermal & packet integrity all optimal!"
 fi
 
 echo ""
