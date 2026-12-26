@@ -70,7 +70,7 @@ return view.extend({
 		var inpOosSec = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 10, 'max': 120, 'value': cfg.oos_unlock_sec != null ? cfg.oos_unlock_sec : 20, 'style': 'width:80px;' });
 		var inpMaxCand = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 1, 'max': 5, 'value': cfg.max_candidates != null ? cfg.max_candidates : 3, 'style': 'width:80px;' });
 		var inpSpeedSec = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 5, 'max': 20, 'value': cfg.speedtest_sec != null ? cfg.speedtest_sec : 8, 'style': 'width:80px;' });
-		var inpCooldown = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 1, 'max': 120, 'value': cfg.cooldown_min != null ? cfg.cooldown_min : 10, 'style': 'width:80px;' });
+		var inpCooldown = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 1, 'max': 120, 'value': cfg.cooldown_min != null ? cfg.cooldown_min : 60, 'style': 'width:80px;' });
 		var btnSave = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, '保存配置');
 
 		var statusMap = {
@@ -208,18 +208,20 @@ return view.extend({
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, '候选小区实测对比'),
-				E('table', { 'class': 'table' }, [
-					E('thead', {}, E('tr', { 'class': 'tr table-titles' }, [
-						E('th', { 'class': 'th' }, '候选小区'),
-						E('th', { 'class': 'th' }, '状态'),
-						E('th', { 'class': 'th' }, '带宽'),
-						E('th', { 'class': 'th' }, 'RSRP / SINR'),
-						E('th', { 'class': 'th' }, '实测下行'),
-						E('th', { 'class': 'th' }, 'Ping'),
-						E('th', { 'class': 'th' }, '综合评分'),
-						E('th', { 'class': 'th' }, '结果')
-					])),
-					candTableBody
+				E('div', { 'style': 'width:100%;overflow-x:auto;' }, [
+					E('table', { 'class': 'table' }, [
+						E('thead', {}, E('tr', { 'class': 'tr table-titles' }, [
+							E('th', { 'class': 'th' }, '候选小区'),
+							E('th', { 'class': 'th' }, '状态'),
+							E('th', { 'class': 'th' }, '带宽'),
+							E('th', { 'class': 'th' }, 'RSRP / SINR'),
+							E('th', { 'class': 'th' }, '实测下行'),
+							E('th', { 'class': 'th' }, 'Ping'),
+							E('th', { 'class': 'th' }, '综合评分'),
+							E('th', { 'class': 'th' }, '结果')
+						])),
+						candTableBody
+					])
 				])
 			]),
 			E('div', { 'class': 'cbi-section' }, [

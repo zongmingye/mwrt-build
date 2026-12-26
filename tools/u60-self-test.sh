@@ -427,8 +427,101 @@ else
     warn "Battery telemetry unavailable"
 fi
 
+# ------------------------------------------------------------------
+section "11/11" "Frontend Data Accuracy & Chart Readability"
+# ------------------------------------------------------------------
+# 1) ZRam live panel & UCI calibration match running kernel
+Z_BYTES=$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)
+Z_MB=$(( (Z_BYTES + 524288) / 1048576 ))
+Z_UCI_MB=$(uci -q get system.@system[0].zram_size_mb 2>/dev/null || echo 0)
+Z_ALGO_LIVE=$(tr ' ' '\n' < /sys/block/zram0/comp_algorithm 2>/dev/null | sed -n 's/^\[\(.*\)\]$/\1/p' | head -n 1)
+Z_UCI_ALGO=$(uci -q get system.@system[0].zram_comp_algo 2>/dev/null || echo "")
+Z_DIFF=$((Z_MB - Z_UCI_MB))
+[ "$Z_DIFF" -lt 0 ] && Z_DIFF=$((-Z_DIFF))
+if grep -q "u60-zram-live" /www/luci-static/resources/view/system/system.js 2>/dev/null && \
+   [ "$Z_MB" -gt 0 ] && [ "$Z_DIFF" -le 1 ] && [ "$Z_ALGO_LIVE" = "$Z_UCI_ALGO" ]; then
+    ok "ZRam live UI & UCI match kernel (${Z_MB} MB, algo=${Z_ALGO_LIVE})"
+else
+    fail "ZRam UI/UCI mismatch (kernel=${Z_MB}MB/${Z_ALGO_LIVE} uci=${Z_UCI_MB}MB/${Z_UCI_ALGO})"
+fi
+
+# 2) Speedtest dynamic Y-axis & gauge auto-scale
+if [ -f /usr/lib/lua/luci/view/speedtest/index.htm ] && \
+   grep -q "u60-speedtest-autoscale" /usr/lib/lua/luci/view/speedtest/index.htm && \
+   ! grep -q "\[0, 500, 1000\]" /usr/lib/lua/luci/view/speedtest/index.htm; then
+    ok "Speedtest chart & gauge dynamic Y-axis active (niceScale)"
+else
+    fail "Speedtest chart still uses hardcoded Y-axis or missing autoscale patch"
+fi
+
+# 3) Anti-clipping CSS & responsive table checks across custom LuCI views
+if grep -q "min-width: 0" /www/luci-static/resources/view/u60/iperf.js 2>/dev/null && \
+   grep -q "niceYMax" /www/luci-static/resources/view/u60/iperf.js 2>/dev/null && \
+   grep -q "start_time" /www/luci-static/resources/view/u60/iperf.js 2>/dev/null && \
+   grep -q "overflow-x:auto" /www/luci-static/resources/view/u60/iperf.js 2>/dev/null && \
+   grep -q "overflow-x:auto" /www/luci-static/resources/view/u60/cellopt.js 2>/dev/null && \
+   grep -q "overflow-x:auto" /www/luci-static/resources/view/u60/pcap.js 2>/dev/null; then
+    ok "LuCI anti-clipping layout & time-axis guards OK (iperf/cellopt/pcap)"
+else
+    fail "LuCI layout readability guard missing in iperf.js/cellopt.js/pcap.js"
+fi
+
+# 4) iPerf3 both-mode 2s+2s loopback accuracy & sample continuity check (preserves user state)
+if [ -x /usr/sbin/u60-iperf-runner ] && [ -x /usr/bin/iperf3 ]; then
+    cp -f /tmp/u60-iperf-live.json /tmp/.st-ipf-live.bak 2>/dev/null || true
+    cp -f /tmp/u60-iperf-history.json /tmp/.st-ipf-hist.bak 2>/dev/null || true
+    iperf3 -s -p 5298 -D --pidfile /tmp/.st-ipf-srv.pid >/dev/null 2>&1 || true
+    sleep 1
+    /usr/sbin/u60-iperf-runner client 127.0.0.1 5298 2 2 both >/dev/null 2>&1 || true
+    kill $(cat /tmp/.st-ipf-srv.pid 2>/dev/null) 2>/dev/null || true
+    rm -f /tmp/.st-ipf-srv.pid
+    IPF_CHK=$(ucode -e '
+      import * as fs from "fs";
+      let d = json(fs.readfile("/tmp/u60-iperf-live.json") || "{}");
+      let ok_t = match(d.start_time || "", /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/) && match(d.end_time || "", /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/);
+      let both = 0;
+      if (type(d.samples) == "array") {
+        for (let i = 0; i < length(d.samples); i++) {
+          let s = d.samples[i];
+          if (type(s) == "array" && s[1] != null && s[1] > 0 && s[2] != null && s[2] > 0) both++;
+        }
+      }
+      let inv = (d.direction == "both" && d.duration == 4 && ok_t && both >= 2 &&
+                 d.down_min > 0 && d.down_min <= d.down_avg && d.down_avg <= d.down_peak &&
+                 d.up_min > 0 && d.up_min <= d.up_avg && d.up_avg <= d.up_peak);
+      print(inv ? ("OK:" + both + ":" + d.start_time + "-" + d.end_time) : "BAD");
+    ' 2>/dev/null || echo "BAD")
+    if [ -f /tmp/.st-ipf-live.bak ]; then mv -f /tmp/.st-ipf-live.bak /tmp/u60-iperf-live.json; else rm -f /tmp/u60-iperf-live.json; fi
+    if [ -f /tmp/.st-ipf-hist.bak ]; then mv -f /tmp/.st-ipf-hist.bak /tmp/u60-iperf-history.json; else rm -f /tmp/u60-iperf-history.json; fi
+    case "$IPF_CHK" in
+        OK:*) ok "iPerf3 both-mode accuracy OK (samples=${IPF_CHK#OK:}, min<=avg<=peak, dur=4s)" ;;
+        *)    fail "iPerf3 both-mode loopback accuracy check failed ($IPF_CHK)" ;;
+    esac
+else
+    warn "iPerf3 runner unavailable for accuracy check"
+fi
+
+# 5) Live RPCD & Usage JSON sanity (no NaN, valid bounds)
+RPC_CHK=$(ucode -e '
+  import * as fs from "fs";
+  function sh_json(c) { let p = fs.popen(c, "r"); if (!p) return null; let s = p.read("all") || ""; p.close(); try { return json(s); } catch (e) { return null; } }
+  let c = sh_json("ubus call u60.cellopt status 2>/dev/null");
+  let pc = sh_json("ubus call u60.pcap status 2>/dev/null");
+  let u = sh_json("/usr/sbin/u60-usage-ctl status 2>/dev/null");
+  let ok_c = (c && c.ok && c.config && c.config.cooldown_min >= 30);
+  let ok_p = (pc && type(pc.tmp_free_mb) == "int" && pc.tmp_free_mb > 50);
+  let ok_u = (u && u.ok && u.state && u.state.gen_rem_mb >= 0 && u.state.gen_used_mb >= 0 && u.state.dir_rem_mb >= 0);
+  if (ok_c && ok_p && ok_u) print("OK");
+  else print("BAD:cellopt=" + ok_c + ":pcap=" + ok_p + ":usage=" + ok_u);
+' 2>/dev/null || echo "BAD")
+if [ "$RPC_CHK" = "OK" ]; then
+    ok "RPCD/Usage telemetry bounds OK (cellopt cooldown>=30m, pcap tmp>50MB, usage>=0)"
+else
+    fail "RPCD/Usage telemetry bounds failed ($RPC_CHK)"
+fi
+
 if [ "$STRESS_SEC" -gt 0 ]; then
-    section "11/11" "Multi-Concurrency Bidirectional WAN Stress (${STRESS_SEC}s: ${STRESS_DL_STREAMS} DL + ${STRESS_UL_STREAMS} UL)"
+    section "12/12" "Multi-Concurrency Bidirectional WAN Stress (${STRESS_SEC}s: ${STRESS_DL_STREAMS} DL + ${STRESS_UL_STREAMS} UL)"
     IDLE_PING=$(ping -c 4 -W 2 223.5.5.5 2>/dev/null | awk -F'[=/ ]+' '/round-trip/{print $5}')
     IDLE_PING="${IDLE_PING:-0}"
     START_SOC=$(for z in /sys/class/thermal/thermal_zone*; do [ "$(cat "$z/type" 2>/dev/null)" = "cpuss-0" ] && awk '{printf "%.1f", $1/1000}' "$z/temp"; done | head -n 1)

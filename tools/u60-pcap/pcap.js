@@ -266,16 +266,18 @@ return view.extend({
 					E('h3', { 'style': 'margin:0;' }, '已保存的抓包文件 (/tmp/u60-pcap)'),
 					clearBtn
 				]),
-				E('table', { 'class': 'table' }, [
-					E('thead', {}, [
-						E('tr', { 'class': 'tr table-titles' }, [
-							E('th', { 'class': 'th' }, '文件名'),
-							E('th', { 'class': 'th' }, '大小'),
-							E('th', { 'class': 'th' }, '修改时间'),
-							E('th', { 'class': 'th' }, '操作')
-						])
-					]),
-					filesBody
+				E('div', { 'style': 'width:100%;overflow-x:auto;' }, [
+					E('table', { 'class': 'table' }, [
+						E('thead', {}, [
+							E('tr', { 'class': 'tr table-titles' }, [
+								E('th', { 'class': 'th' }, '文件名'),
+								E('th', { 'class': 'th' }, '大小'),
+								E('th', { 'class': 'th' }, '修改时间'),
+								E('th', { 'class': 'th' }, '操作')
+							])
+						]),
+						filesBody
+					])
 				])
 			])
 		]);

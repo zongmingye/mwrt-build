@@ -209,6 +209,7 @@ jobs:
           cp ../self/tools/u60-net-opt rootfs-overlay/usr/sbin/u60-net-opt
           cp ../self/tools/u60-self-test.sh rootfs-overlay/usr/sbin/u60-self-test
           python3 ../self/tools/patch-u60-wifi-lowlat.py rootfs-overlay/usr/sbin/u60-wifi-mgr rootfs-overlay/usr/libexec/u60-wifi-hapd.sh
+          python3 ../self/tools/patch-speedtest-ui.py rootfs-overlay/usr/lib/lua/luci/view/speedtest/index.htm
           cp ../self/tools/u60-cell-opt/u60-cell-opt rootfs-overlay/usr/sbin/u60-cell-opt
           cp ../self/tools/u60-cell-opt/u60.cellopt rootfs-overlay/usr/libexec/rpcd/u60.cellopt
           cp ../self/tools/u60-cell-opt/luci-app-u60-cellopt.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-cellopt.json
@@ -217,9 +218,10 @@ jobs:
           mkdir -p rootfs-overlay/etc/uci-defaults
           cp ../self/tools/u60-zram/luci-u60-zram.json rootfs-overlay/usr/share/rpcd/acl.d/luci-u60-zram.json
           cp ../self/tools/u60-zram/patch-system-zram.uc rootfs-overlay/etc/uci-defaults/99-u60-zram-ui
+          cp ../self/tools/u60-zram/patch-system-zram.uc rootfs-overlay/usr/sbin/u60-zram-ui-sync
           chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-usage-ctl rootfs-overlay/usr/sbin/u60-net-opt rootfs-overlay/usr/sbin/u60-self-test \
                      rootfs-overlay/usr/sbin/u60-cell-opt rootfs-overlay/usr/libexec/rpcd/u60.cellopt \
-                     rootfs-overlay/etc/uci-defaults/99-u60-zram-ui
+                     rootfs-overlay/etc/uci-defaults/99-u60-zram-ui rootfs-overlay/usr/sbin/u60-zram-ui-sync
           chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-cellopt.json \
                      rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-cellopt.json \
                      rootfs-overlay/www/luci-static/resources/view/u60/cellopt.js \
@@ -251,7 +253,7 @@ jobs:
           START=95
           STOP=10
           start() {
-              (sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true; /usr/sbin/u60-usage-ctl refresh-ui >/dev/null 2>&1 || true; sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-usage-ctl boot-auto >/dev/null 2>&1 || true) >/dev/null 2>&1 &
+              (sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-zram-ui-sync >/dev/null 2>&1 || true; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true; /usr/sbin/u60-usage-ctl refresh-ui >/dev/null 2>&1 || true; sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-usage-ctl boot-auto >/dev/null 2>&1 || true) >/dev/null 2>&1 &
           }
           NETOPT
           chmod 0755 rootfs-overlay/etc/init.d/u60-net-opt
@@ -362,6 +364,7 @@ jobs:
           grep -q "MENU_SEL" ../self/tools/u60-stk-cat.c || { echo "missing MENU_SEL IPC in u60-stk-cat.c"; exit 1; }
           grep -q "u60-wifi-lowlat-v2" rootfs-overlay/usr/sbin/u60-wifi-mgr || { echo "missing u60-wifi-lowlat-v2 in u60-wifi-mgr"; exit 1; }
           grep -q "u60-wifi-lowlat" rootfs-overlay/usr/libexec/u60-wifi-hapd.sh || { echo "missing u60-wifi-lowlat in u60-wifi-hapd.sh"; exit 1; }
+          python3 ../self/tools/ci-ui-verify.py .
           grep -q "^CONFIG_SND_USB_AUDIO=y$" kernel-7.3.9/kernel-7.3.9-u60pro.config || { echo "missing CONFIG_SND_USB_AUDIO=y"; exit 1; }
           if grep -Eq "^CONFIG_(BT|WIREGUARD)=" kernel-7.3.9/kernel-7.3.9-u60pro.config; then echo "unexpected CONFIG_BT/WIREGUARD in kernel config"; exit 1; fi
       - name: Build (README step 3)
@@ -406,6 +409,9 @@ jobs:
           grep -q '^rootfs/www/luci-static/resources/view/u60/cellopt.js$' /tmp/pkg.list || { echo "missing cellopt.js in installer"; exit 1; }
           grep -q '^rootfs/usr/share/rpcd/acl.d/luci-u60-zram.json$' /tmp/pkg.list || { echo "missing luci-u60-zram.json in installer"; exit 1; }
           grep -q '^rootfs/etc/uci-defaults/99-u60-zram-ui$' /tmp/pkg.list || { echo "missing 99-u60-zram-ui in installer"; exit 1; }
+          grep -q '^rootfs/usr/sbin/u60-zram-ui-sync$' /tmp/pkg.list || { echo "missing u60-zram-ui-sync in installer"; exit 1; }
+          tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/usr/lib/lua/luci/view/speedtest/index.htm | grep -q 'u60-speedtest-autoscale' || { echo "missing u60-speedtest-autoscale in packaged speedtest/index.htm"; exit 1; }
+          tar -xzf release/mwrt-u60pro-7.3.9-installer.tar.gz -O rootfs/www/luci-static/resources/view/u60/iperf.js | grep -q 'niceYMax' || { echo "missing niceYMax in packaged iperf.js"; exit 1; }
           grep -q '^rootfs/etc/rc.d/S95u60-net-opt$' /tmp/pkg.list || { echo "missing S95u60-net-opt in installer"; exit 1; }
           grep -q '^rootfs/etc/rc.d/K10u60-net-opt$' /tmp/pkg.list || { echo "missing K10u60-net-opt in installer"; exit 1; }
           grep -q '^rootfs/etc/rc.d/S94u60-weather$' /tmp/pkg.list || { echo "missing S94u60-weather in installer"; exit 1; }

@@ -51,20 +51,30 @@ function fmtDur(sec) {
 	return h > 0 ? (h + ':' + p(m) + ':' + p(r)) : (p(m) + ':' + p(r));
 }
 
-function buildSparklineSvg(samples) {
-	var W = 680, H = 130, PL = 42, PR = 12, PT = 10, PB = 20;
+function niceYMax(v) {
+	var n = Number(v) || 0;
+	if (n <= 0) return 100;
+	var steps = [10, 20, 50, 100, 150, 200, 300, 500, 800, 1000, 1500, 2000, 2500];
+	for (var i = 0; i < steps.length; i++) {
+		if (n <= steps[i]) return steps[i];
+	}
+	return Math.ceil(n / 500) * 500;
+}
+
+function buildSparklineSvg(samples, live) {
+	var W = 860, H = 156, PL = 48, PR = 18, PT = 18, PB = 24;
 	var iw = W - PL - PR, ih = H - PT - PB;
 	if (!samples || samples.length < 2) {
-		return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:130px;display:block;">' +
+		return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;max-height:176px;display:block;">' +
 			'<text x="' + (W / 2) + '" y="' + (H / 2) + '" text-anchor="middle" fill="#94a3b8" font-size="13">开始打流后每秒实时绘制最近 60 秒无线速率连续性曲线</text></svg>';
 	}
-	var maxV = 100;
+	var peakV = 0;
 	for (var i = 0; i < samples.length; i++) {
 		var vDl = samples[i][1], vUl = samples[i][2];
-		if (vDl != null && vDl > maxV) maxV = vDl;
-		if (vUl != null && vUl > maxV) maxV = vUl;
+		if (vDl != null && vDl > peakV) peakV = vDl;
+		if (vUl != null && vUl > peakV) peakV = vUl;
 	}
-	maxV = Math.ceil(maxV / 100) * 100;
+	var maxV = niceYMax(peakV);
 	var n = samples.length;
 	function buildSeriesSvg(idx, color) {
 		var segs = [];
@@ -87,7 +97,7 @@ function buildSparklineSvg(samples) {
 				out += '<circle cx="' + seg[0][0].toFixed(1) + '" cy="' + seg[0][1].toFixed(1) + '" r="3" fill="' + color + '"/>';
 			} else {
 				var pts = seg.map(function(p) { return p[0].toFixed(1) + ',' + p[1].toFixed(1); }).join(' ');
-				out += '<polyline fill="none" stroke="' + color + '" stroke-width="2.2" points="' + pts + '"/>';
+				out += '<polyline fill="none" stroke="' + color + '" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" points="' + pts + '"/>';
 			}
 		}
 		return out;
@@ -97,14 +107,23 @@ function buildSparklineSvg(samples) {
 		var gy = PT + ih * (1 - f);
 		var gv = Math.round(maxV * f);
 		grid += '<line x1="' + PL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + gy.toFixed(1) + '" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3,3"/>';
-		grid += '<text x="' + (PL - 6) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" fill="#94a3b8" font-size="10">' + gv + '</text>';
+		grid += '<text x="' + (PL - 8) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" fill="#94a3b8" font-size="11">' + gv + '</text>';
 	});
-	return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:130px;display:block;">' +
+	var lv = live || {};
+	var startLbl = lv.start_time ? String(lv.start_time) : ('-' + n + 's');
+	var endLbl = lv.active ? ('进行中 ' + (lv.end_time || '')) : (lv.end_time ? String(lv.end_time) : '结束');
+	var midLbl = '';
+	if (n >= 4 && lv.elapsed_s > 0) {
+		midLbl = '<text x="' + (PL + iw / 2).toFixed(1) + '" y="' + (H - 5) + '" text-anchor="middle" fill="#94a3b8" font-size="11">历时 ' + fmtDur(lv.elapsed_s) + '</text>';
+	}
+	return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;max-height:176px;display:block;">' +
+		'<text x="' + (PL - 8) + '" y="11" text-anchor="end" fill="#94a3b8" font-size="10">Mbps</text>' +
 		grid +
 		buildSeriesSvg(1, '#0ea5e9') +
 		buildSeriesSvg(2, '#10b981') +
-		'<text x="' + PL + '" y="' + (H - 4) + '" fill="#94a3b8" font-size="10">-' + n + 's</text>' +
-		'<text x="' + (W - PR) + '" y="' + (H - 4) + '" text-anchor="end" fill="#94a3b8" font-size="10">现在 (Mbps)</text>' +
+		'<text x="' + PL + '" y="' + (H - 5) + '" fill="#94a3b8" font-size="11">' + startLbl + '</text>' +
+		midLbl +
+		'<text x="' + (W - PR) + '" y="' + (H - 5) + '" text-anchor="end" fill="#94a3b8" font-size="11">' + endLbl + '</text>' +
 		'</svg>';
 }
 
@@ -157,11 +176,11 @@ return view.extend({
 		var srvPort = st.server_port || 5201;
 
 		var style = E('style', {}, [
-			'.u60-ipf-wrap { max-width: 1040px; width: 100%; box-sizing: border-box; }',
-			'.u60-ipf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-bottom: 16px; }',
-			'.u60-ipf-card { background: var(--background-color-high, #fff); border: 1px solid var(--border-color-medium, #e2e8f0); border-radius: 12px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); box-sizing: border-box; }',
+			'.u60-ipf-wrap { max-width: 100%; width: 100%; box-sizing: border-box; overflow-x: hidden; }',
+			'.u60-ipf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 14px; margin-bottom: 16px; min-width: 0; }',
+			'.u60-ipf-card { background: var(--background-color-high, #fff); border: 1px solid var(--border-color-medium, #e2e8f0); border-radius: 12px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); min-width: 0; max-width: 100%; box-sizing: border-box; overflow: hidden; }',
 			'.u60-ipf-gauge { position: relative; overflow: hidden; }',
-			'.u60-ipf-label { font-size: 13px; font-weight: 600; opacity: 0.78; margin-bottom: 6px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }',
+			'.u60-ipf-label { font-size: 13px; font-weight: 600; opacity: 0.78; margin-bottom: 6px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; min-width: 0; }',
 			'.u60-ipf-val { font-size: 38px; font-weight: 700; line-height: 1.15; letter-spacing: -0.5px; font-variant-numeric: tabular-nums; }',
 			'.u60-ipf-unit { font-size: 14px; font-weight: 500; opacity: 0.65; margin-left: 6px; }',
 			'.u60-ipf-dl { color: #0ea5e9; }',
@@ -384,7 +403,7 @@ return view.extend({
 				? (fmtRate(live.up_avg) + ' / ' + fmtRate(live.up_min))
 				: '-- / --';
 			elContStats.textContent = '下行 均/低: ' + dlStats + ' · 上行 均/低: ' + ulStats + ' Mbps';
-			elChartBox.innerHTML = buildSparklineSvg(live.samples || []);
+			elChartBox.innerHTML = buildSparklineSvg(live.samples || [], live);
 
 			if (live.error) {
 				elErr.textContent = '提示: ' + live.error;
@@ -556,18 +575,20 @@ return view.extend({
 					E('span', {}, '最近测速记录'),
 					btnClearHist
 				]),
-				E('table', { 'class': 'table' }, [
-					E('thead', {}, [
-						E('tr', { 'class': 'tr table-titles' }, [
-							E('th', { 'class': 'th' }, '时间'),
-							E('th', { 'class': 'th' }, '模式'),
-							E('th', { 'class': 'th' }, '终端'),
-							E('th', { 'class': 'th' }, '下行速率'),
-							E('th', { 'class': 'th' }, '上行速率'),
-							E('th', { 'class': 'th' }, '耗时')
-						])
-					]),
-					elHistBody
+				E('div', { 'style': 'width:100%;overflow-x:auto;' }, [
+					E('table', { 'class': 'table' }, [
+						E('thead', {}, [
+							E('tr', { 'class': 'tr table-titles' }, [
+								E('th', { 'class': 'th' }, '时间'),
+								E('th', { 'class': 'th' }, '模式'),
+								E('th', { 'class': 'th' }, '终端'),
+								E('th', { 'class': 'th' }, '下行速率'),
+								E('th', { 'class': 'th' }, '上行速率'),
+								E('th', { 'class': 'th' }, '耗时')
+							])
+						]),
+						elHistBody
+					])
 				])
 			])
 		]);
