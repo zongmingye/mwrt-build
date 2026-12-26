@@ -1,0 +1,519 @@
+#!/usr/bin/ucode
+'use strict';
+/*
+ * u60-usage-ctl: Carrier-agnostic Billing, Voice & Data Quota Query Engine for U60 Pro
+ * Sends free official carrier SMS queries (10086/10010/10001/10099), parses replies,
+ * auto-cleans query SMS from inbox, and exports /tmp/u60-usage.ui for touchscreen UI.
+ *
+ * Subcommands:
+ *   status              Print JSON status
+ *   query               Send carrier SMS query, wait & parse replies, auto-clean inbox
+ *   refresh-ui          Refresh /tmp/u60-usage.ui from persisted state + live traffic
+ *   parse-test <file>   Test parser against saved raw SMS reply file
+ */
+
+import * as fs from 'fs';
+
+const STATE_DIR     = '/data/openwrt-custom/state';
+const STATE_FILE    = STATE_DIR + '/u60-usage.json';
+const UI_FILE       = '/tmp/u60-usage.ui';
+const RAW_FILE      = '/tmp/u60-usage-raw.txt';
+const QUERY_FLAG    = '/tmp/.u60-usage-querying';
+const LOCK_DIR      = '/tmp/u60-usage.lockdir';
+
+function my_pid() {
+	let s = fs.readfile('/proc/self/stat') ?? '';
+	let m = match(s, /^([0-9]+)/);
+	return m ? int(m[1], 10) : 0;
+}
+
+const MY_PID = my_pid();
+
+function sleep_s(sec) {
+	system(['sleep', sprintf('%d', sec)]);
+}
+
+function now_ts() {
+	return time();
+}
+
+function fmt_hm(ts) {
+	if (!ts) return '';
+	let p = fs.popen(sprintf("date -d '@%d' '+%%H:%%M' 2>/dev/null || date '+%%H:%%M'", ts), 'r');
+	let out = p ? trim(p.read('all') ?? '') : '';
+	if (p) p.close();
+	return out;
+}
+
+function pid_alive(pid) {
+	if (!pid || pid <= 0) return false;
+	return fs.access('/proc/' + pid, 'r') == true;
+}
+
+function num(v, defval) {
+	if (v == null || v == '') return defval;
+	let t = type(v);
+	if (t == 'int' || t == 'double') return v;
+	if (t == 'string') {
+		let s = trim(v);
+		if (!match(s, /^-?[0-9]+(\.[0-9]+)?$/)) return defval;
+		try { return json(s); } catch (e) { return defval; }
+	}
+	return defval;
+}
+
+function sh_out(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let d = p.read('all') ?? '';
+	p.close();
+	return d;
+}
+
+function read_json(path, defval) {
+	let raw = fs.readfile(path);
+	if (!raw) return defval;
+	try {
+		let j = json(raw);
+		return (j != null) ? j : defval;
+	} catch (e) {
+		return defval;
+	}
+}
+
+function write_json_atomic(path, obj) {
+	let tmp = path + '.tmp.' + MY_PID;
+	fs.writefile(tmp, sprintf('%J\n', obj));
+	fs.rename(tmp, path);
+}
+
+function acquire_lock() {
+	if (system(['mkdir', LOCK_DIR]) == 0) {
+		fs.writefile(LOCK_DIR + '/pid', sprintf('%d\n', MY_PID));
+		return true;
+	}
+	let old = int(num(trim(fs.readfile(LOCK_DIR + '/pid') ?? '0'), 0));
+	if (old > 0 && !pid_alive(old)) {
+		system(['rm', '-rf', LOCK_DIR]);
+		if (system(['mkdir', LOCK_DIR]) == 0) {
+			fs.writefile(LOCK_DIR + '/pid', sprintf('%d\n', MY_PID));
+			return true;
+		}
+	}
+	return false;
+}
+
+function release_lock() {
+	system(['rm', '-rf', LOCK_DIR]);
+}
+
+function fmt_mb(mb) {
+	if (mb == null || mb < 0) return '';
+	if (mb >= 1024.0) return sprintf('%.2fG', mb / 1024.0);
+	return sprintf('%.0fM', mb);
+}
+
+function fmt_bytes_short(b) {
+	let v = num(b, 0);
+	if (v >= 1073741824.0) return sprintf('%.2fG', v / 1073741824.0);
+	if (v >= 1048576.0) return sprintf('%.1fM', v / 1048576.0);
+	return sprintf('%.0fK', v / 1024.0);
+}
+
+function calc_rem_pct(used, rem) {
+	let u = (used != null && used >= 0) ? used : 0;
+	let r = (rem != null && rem >= 0) ? rem : 0;
+	let tot = u + r;
+	if (tot <= 0) return -1;
+	let pct = int((r * 100.0) / tot + 0.5);
+	if (pct < 0) pct = 0;
+	if (pct > 100) pct = 100;
+	return pct;
+}
+
+function get_modem_snap() {
+	let out = sh_out('u60-ctl status 2>/dev/null');
+	if (!out) return null;
+	try { return json(out); } catch (e) { return null; }
+}
+
+function detect_carrier(snap) {
+	let m = (snap && snap.modem) ? snap.modem : {};
+	let plmn = '' + (m.registered_plmn ?? '');
+	let op = '' + (m.operator_zh ?? '') + ' ' + (m.spn ?? '');
+
+	if (plmn == '46000' || plmn == '46002' || plmn == '46004' || plmn == '46007' || plmn == '46008' || index(op, '移动') >= 0 || index(op, 'CMCC') >= 0) {
+		return { name: '中国移动', dest: '10086', cmds: ['YE', 'CXYL'], prefix: '10086' };
+	}
+	if (plmn == '46001' || plmn == '46006' || plmn == '46009' || index(op, '联通') >= 0 || index(op, 'CUCC') >= 0) {
+		return { name: '中国联通', dest: '10010', cmds: ['YE', '108'], prefix: '10010' };
+	}
+	if (plmn == '46003' || plmn == '46005' || plmn == '46011' || index(op, '电信') >= 0 || index(op, 'CTCC') >= 0) {
+		return { name: '中国电信', dest: '10001', cmds: ['102', '108'], prefix: '10001' };
+	}
+	if (plmn == '46015' || index(op, '广电') >= 0 || index(op, 'CBN') >= 0) {
+		return { name: '中国广电', dest: '10099', cmds: ['YE', 'CXYL'], prefix: '10099' };
+	}
+	return { name: '中国移动', dest: '10086', cmds: ['YE', 'CXYL'], prefix: '10086' };
+}
+
+function to_mb(val_str, unit_str) {
+	let v = num(val_str, -1);
+	if (v < 0) return -1;
+	let u = uc(trim(unit_str ?? 'MB'));
+	if (substr(u, 0, 1) == 'T') return v * 1024.0 * 1024.0;
+	if (substr(u, 0, 1) == 'G') return v * 1024.0;
+	if (substr(u, 0, 1) == 'K') return v / 1024.0;
+	return v;
+}
+
+function parse_mb_after(text, kw_regex) {
+	let m = match(text, kw_regex);
+	if (!m) return -1;
+	return to_mb(m[1], m[2]);
+}
+
+function parse_billing_text(full_text) {
+	let res = {
+		fee_bal: null,
+		fee_used: null,
+		voice_used: -1,
+		voice_rem: -1,
+		gen_used_mb: -1,
+		gen_rem_mb: -1,
+		dir_used_mb: -1,
+		dir_rem_mb: -1,
+		has_fee: false,
+		has_quota: false
+	};
+	if (!full_text || full_text == '') return res;
+
+	// Normalize separators
+	let norm = replace(full_text, /：/g, ':');
+	norm = replace(norm, /，/g, ',');
+	norm = replace(norm, /；/g, ';');
+	norm = replace(norm, /。/g, '\n');
+
+	// 1. Balance (元)
+	let mb = match(norm, /(可用余额|话费余额|当前余额|账户余额|余额)[^0-9-]{0,12}(-?[0-9]+(\.[0-9]+)?)元/);
+	if (mb) {
+		res.fee_bal = sprintf('%.2f', num(mb[2], 0));
+		res.has_fee = true;
+	}
+
+	// 2. Monthly spend (元)
+	let mu = match(norm, /(已消费|本月消费|实时话费|当月话费|本月已产生|本月已消费|当前消费)[^0-9]{0,12}([0-9]+(\.[0-9]+)?)元/);
+	if (mu) {
+		res.fee_used = sprintf('%.2f', num(mu[2], 0));
+		res.has_fee = true;
+	}
+
+	// Split into clauses for line-scoped voice & data extraction
+	let lines = split(norm, /[\r\n;]+/);
+	let v_used_sum = 0, v_used_hit = false;
+	let v_rem_sum = 0, v_rem_hit = false;
+	let g_used_sum = 0, g_used_hit = false;
+	let g_rem_sum = 0, g_rem_hit = false;
+	let d_used_sum = 0, d_used_hit = false;
+	let d_rem_sum = 0, d_rem_hit = false;
+	let any_used_sum = 0, any_used_hit = false;
+	let any_rem_sum = 0, any_rem_hit = false;
+
+	for (let raw_l in lines) {
+		let l = trim(raw_l);
+		if (l == '') continue;
+
+		// Skip promotional / link lines that mention 流量/语音 without actual quantities
+		let is_voice = (index(l, '语音') >= 0 || index(l, '通话') >= 0 || index(l, '主叫') >= 0);
+		let is_data = (index(l, '流量') >= 0);
+		let is_dir = (index(l, '定向') >= 0 || index(l, '专属') >= 0 || index(l, '免流') >= 0 || index(l, '咪咕') >= 0 || index(l, '抖音') >= 0);
+		let is_gen = (index(l, '通用') >= 0 || index(l, '国内通用') >= 0 || index(l, '全国通用') >= 0 || index(l, '结转') >= 0);
+		let is_summary = (index(l, '合计') >= 0 || index(l, '共计') >= 0 || index(l, '总计') >= 0);
+
+		if (is_voice) {
+			let vu = match(l, /(已使用|已用)[^0-9]{0,10}([0-9]+)分钟/);
+			let vr = match(l, /(剩余|可用|还剩)[^0-9]{0,10}([0-9]+)分钟/);
+			if (vu && (!is_summary || !v_used_hit)) {
+				let v = int(num(vu[2], 0));
+				if (is_summary) { v_used_sum = v; } else { v_used_sum += v; }
+				v_used_hit = true;
+			}
+			if (vr && (!is_summary || !v_rem_hit)) {
+				let v = int(num(vr[2], 0));
+				if (is_summary) { v_rem_sum = v; } else { v_rem_sum += v; }
+				v_rem_hit = true;
+			}
+		}
+
+		if (is_data) {
+			// Match quantity with unit (TB/GB/G/MB/M/KB/K)
+			let du = match(l, /(已使用|已用)[^0-9]{0,10}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
+			let dr = match(l, /(剩余|可用|还剩)[^0-9]{0,10}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
+
+			if (du) {
+				let mb_u = to_mb(du[2], du[4]);
+				if (mb_u >= 0) {
+					if (is_dir) { d_used_sum += mb_u; d_used_hit = true; }
+					else if (is_gen) { g_used_sum += mb_u; g_used_hit = true; }
+					else { any_used_sum += mb_u; any_used_hit = true; }
+				}
+			}
+			if (dr) {
+				let mb_r = to_mb(dr[2], dr[4]);
+				if (mb_r >= 0) {
+					if (is_dir) { d_rem_sum += mb_r; d_rem_hit = true; }
+					else if (is_gen) { g_rem_sum += mb_r; g_rem_hit = true; }
+					else { any_rem_sum += mb_r; any_rem_hit = true; }
+				}
+			}
+		}
+	}
+
+	if (v_used_hit) { res.voice_used = v_used_sum; res.has_quota = true; }
+	if (v_rem_hit)  { res.voice_rem = v_rem_sum;   res.has_quota = true; }
+
+	if (g_used_hit) { res.gen_used_mb = g_used_sum; res.has_quota = true; }
+	else if (any_used_hit) { res.gen_used_mb = any_used_sum; res.has_quota = true; }
+
+	if (g_rem_hit) { res.gen_rem_mb = g_rem_sum; res.has_quota = true; }
+	else if (any_rem_hit) { res.gen_rem_mb = any_rem_sum; res.has_quota = true; }
+
+	if (d_used_hit) { res.dir_used_mb = d_used_sum; res.has_quota = true; }
+	if (d_rem_hit)  { res.dir_rem_mb = d_rem_sum;   res.has_quota = true; }
+
+	return res;
+}
+
+function load_state() {
+	let s = read_json(STATE_FILE, null);
+	if (type(s) != 'object') {
+		s = {
+			ok: false,
+			carrier: '',
+			dest: '',
+			updated_ts: 0,
+			fee_bal: '',
+			fee_used: '',
+			voice_used: -1,
+			voice_rem: -1,
+			gen_used_mb: -1,
+			gen_rem_mb: -1,
+			dir_used_mb: -1,
+			dir_rem_mb: -1,
+			err: ''
+		};
+	}
+	return s;
+}
+
+function export_ui(st, querying, snap_opt) {
+	let snap = snap_opt ?? get_modem_snap();
+	let c = detect_carrier(snap);
+	let local_today = (snap && snap.today_bytes != null) ? fmt_bytes_short(snap.today_bytes) : '-';
+	let local_month = (snap && snap.month_bytes != null) ? fmt_bytes_short(snap.month_bytes) : '-';
+
+	let v_pct = calc_rem_pct(st.voice_used, st.voice_rem);
+	let g_pct = calc_rem_pct(st.gen_used_mb, st.gen_rem_mb);
+	let dir_has = (st.dir_used_mb >= 0 || st.dir_rem_mb >= 0) ? 1 : 0;
+	let d_pct = dir_has ? calc_rem_pct(st.dir_used_mb, st.dir_rem_mb) : -1;
+
+	let lines = [
+		'ok=' + (st.ok ? '1' : '0'),
+		'querying=' + (querying ? '1' : '0'),
+		'carrier=' + (st.carrier && st.carrier != '' ? st.carrier : c.name),
+		'dest=' + (st.dest && st.dest != '' ? st.dest : c.dest),
+		'updated=' + fmt_hm(num(st.updated_ts, 0)),
+		'fee_bal=' + (st.fee_bal ?? ''),
+		'fee_used=' + (st.fee_used ?? ''),
+		'voice_used=' + (st.voice_used >= 0 ? sprintf('%d', int(st.voice_used)) : ''),
+		'voice_rem=' + (st.voice_rem >= 0 ? sprintf('%d', int(st.voice_rem)) : ''),
+		'voice_pct=' + sprintf('%d', v_pct),
+		'gen_used=' + fmt_mb(st.gen_used_mb),
+		'gen_rem=' + fmt_mb(st.gen_rem_mb),
+		'gen_pct=' + sprintf('%d', g_pct),
+		'dir_has=' + sprintf('%d', dir_has),
+		'dir_used=' + fmt_mb(st.dir_used_mb),
+		'dir_rem=' + fmt_mb(st.dir_rem_mb),
+		'dir_pct=' + sprintf('%d', d_pct),
+		'local_today=' + local_today,
+		'local_month=' + local_month,
+		'err=' + replace('' + (st.err ?? ''), /[\r\n=]/g, ' ')
+	];
+	let tmp = UI_FILE + '.tmp.' + MY_PID;
+	fs.writefile(tmp, join('\n', lines) + '\n');
+	fs.rename(tmp, UI_FILE);
+}
+
+function get_sms_list() {
+	let out = sh_out('u60-ctl sms-list 2>/dev/null');
+	if (!out) return [];
+	try {
+		let j = json(out);
+		return (j && type(j.messages) == 'array') ? j.messages : [];
+	} catch (e) {
+		return [];
+	}
+}
+
+function run_query() {
+	if (!acquire_lock()) {
+		return { ok: false, error: 'already_querying' };
+	}
+
+	let st = load_state();
+	try {
+		fs.writefile(QUERY_FLAG, '1\n');
+		let snap = get_modem_snap();
+		let carrier = detect_carrier(snap);
+		st.carrier = carrier.name;
+		st.dest = carrier.dest;
+		st.err = '';
+		export_ui(st, true, snap);
+
+		// Snapshot existing SMS IDs
+		let existing = {};
+		for (let m in get_sms_list()) {
+			let mid = '' + (m.id ?? m.idx ?? '');
+			if (mid != '') existing[mid] = true;
+		}
+
+		// Send free balance & quota query SMS
+		let send_ok = false;
+		let last_err = '';
+		for (let i = 0; i < length(carrier.cmds); i++) {
+			let so = sh_out(sprintf("u60-ctl sms-send '%s' '%s' 2>/dev/null", carrier.dest, carrier.cmds[i]));
+			try {
+				let sj = json(so);
+				if (sj && sj.ok) send_ok = true;
+				else last_err = sj ? (sj.error ?? '短信发送失败') : '短信发送失败';
+			} catch (e) {
+				last_err = '短信接口异常';
+			}
+			if (i + 1 < length(carrier.cmds)) sleep_s(3);
+		}
+
+		if (!send_ok) {
+			st.err = last_err != '' ? last_err : '查询短信发送失败';
+			export_ui(st, false, snap);
+			fs.unlink(QUERY_FLAG);
+			release_lock();
+			return { ok: false, error: st.err };
+		}
+
+		// Poll up to 36s for carrier replies
+		let new_ids = [];
+		let seen_new = {};
+		let combined = '';
+		let first_reply_ts = 0;
+		let parsed = null;
+		let elapsed = 0;
+
+		while (elapsed < 36) {
+			sleep_s(3);
+			elapsed += 3;
+			let msgs = get_sms_list();
+			for (let m in msgs) {
+				let mid = '' + (m.id ?? m.idx ?? '');
+				let sender = '' + (m.sender ?? m.from ?? '');
+				let txt = '' + (m.text ?? m.body ?? '');
+				if (mid == '' || existing[mid] || seen_new[mid]) continue;
+				if (index(sender, carrier.prefix) >= 0) {
+					seen_new[mid] = true;
+					push(new_ids, mid);
+					if (!first_reply_ts) first_reply_ts = now_ts();
+					combined += '\n--- FROM ' + sender + ' ---\n' + txt + '\n';
+				}
+			}
+			if (combined != '') {
+				parsed = parse_billing_text(combined);
+				if (parsed.has_fee && parsed.has_quota) break;
+				if (length(new_ids) >= 2 && (now_ts() - first_reply_ts) >= 6) break;
+			}
+		}
+
+		if (combined == '') {
+			st.err = '等待运营商回复超时，请稍后重试';
+			export_ui(st, false, snap);
+			fs.unlink(QUERY_FLAG);
+			release_lock();
+			return { ok: false, error: st.err };
+		}
+
+		fs.writefile(RAW_FILE, combined);
+		parsed = parse_billing_text(combined);
+
+		if (parsed.fee_bal != null) st.fee_bal = parsed.fee_bal;
+		if (parsed.fee_used != null) st.fee_used = parsed.fee_used;
+		if (parsed.voice_used >= 0) st.voice_used = parsed.voice_used;
+		if (parsed.voice_rem >= 0) st.voice_rem = parsed.voice_rem;
+		if (parsed.gen_used_mb >= 0) st.gen_used_mb = parsed.gen_used_mb;
+		if (parsed.gen_rem_mb >= 0) st.gen_rem_mb = parsed.gen_rem_mb;
+		if (parsed.dir_used_mb >= 0) st.dir_used_mb = parsed.dir_used_mb;
+		if (parsed.dir_rem_mb >= 0) st.dir_rem_mb = parsed.dir_rem_mb;
+
+		st.ok = (parsed.has_fee || parsed.has_quota);
+		st.updated_ts = now_ts();
+		st.err = st.ok ? '' : '已收到回复但未能解析字段，见 /tmp/u60-usage-raw.txt';
+
+		fs.mkdir(STATE_DIR, 0o755);
+		write_json_atomic(STATE_FILE, st);
+		export_ui(st, false, snap);
+
+		// Auto-delete temporary carrier reply SMS to keep inbox clean
+		for (let did in new_ids) {
+			sh_out(sprintf("u60-ctl sms-delete '%s' >/dev/null 2>&1", did));
+		}
+
+		fs.unlink(QUERY_FLAG);
+		release_lock();
+		return { ok: st.ok, state: st, cleaned_sms: length(new_ids) };
+	} catch (err) {
+		st.err = '查询异常: ' + err;
+		export_ui(st, false, null);
+		fs.unlink(QUERY_FLAG);
+		release_lock();
+		return { ok: false, error: st.err };
+	}
+}
+
+let cmd = ARGV[0] ?? 'status';
+if (cmd == 'status') {
+	let st = load_state();
+	let querying = fs.access(QUERY_FLAG, 'r') == true;
+	export_ui(st, querying, null);
+	print(sprintf('%J\n', { ok: true, querying: querying, state: st }));
+} else if (cmd == 'refresh-ui') {
+	let st = load_state();
+	let querying = fs.access(QUERY_FLAG, 'r') == true;
+	export_ui(st, querying, null);
+	print('{"ok":true}\n');
+} else if (cmd == 'query') {
+	let r = run_query();
+	print(sprintf('%J\n', r));
+	exit(r.ok ? 0 : 1);
+} else if (cmd == 'parse-test') {
+	let f = ARGV[1] ?? RAW_FILE;
+	let txt = fs.readfile(f) ?? '';
+	let p = parse_billing_text(txt);
+	print(sprintf('%J\n', p));
+	if (p.has_fee || p.has_quota) {
+		let st = load_state();
+		if (p.fee_bal != null) st.fee_bal = p.fee_bal;
+		if (p.fee_used != null) st.fee_used = p.fee_used;
+		if (p.voice_used >= 0) st.voice_used = p.voice_used;
+		if (p.voice_rem >= 0) st.voice_rem = p.voice_rem;
+		if (p.gen_used_mb >= 0) st.gen_used_mb = p.gen_used_mb;
+		if (p.gen_rem_mb >= 0) st.gen_rem_mb = p.gen_rem_mb;
+		if (p.dir_used_mb >= 0) st.dir_used_mb = p.dir_used_mb;
+		if (p.dir_rem_mb >= 0) st.dir_rem_mb = p.dir_rem_mb;
+		st.ok = true;
+		st.err = '';
+		st.updated_ts = st.updated_ts || now_ts();
+		fs.mkdir(STATE_DIR, 0o755);
+		write_json_atomic(STATE_FILE, st);
+		export_ui(st, false, null);
+	}
+} else {
+	print('Usage: u60-usage-ctl {status|refresh-ui|query|parse-test [file]}\n');
+	exit(1);
+}
