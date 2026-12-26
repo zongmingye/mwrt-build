@@ -223,48 +223,57 @@ function parse_billing_text(full_text) {
 		let l = trim(raw_l);
 		if (l == '') continue;
 
-		// Skip promotional / link lines that mention 流量/语音 without actual quantities
+		// Skip promotional / out-of-bundle rate-rule clauses
+		if (index(l, '套外超出') >= 0 || index(l, '按照') >= 0 || index(l, '预约人工') >= 0) continue;
+
 		let is_voice = (index(l, '语音') >= 0 || index(l, '通话') >= 0 || index(l, '主叫') >= 0);
 		let is_data = (index(l, '流量') >= 0);
-		let is_dir = (index(l, '定向') >= 0 || index(l, '专属') >= 0 || index(l, '免流') >= 0 || index(l, '咪咕') >= 0 || index(l, '抖音') >= 0);
-		let is_gen = (index(l, '通用') >= 0 || index(l, '国内通用') >= 0 || index(l, '全国通用') >= 0 || index(l, '结转') >= 0);
+		let is_dir = (index(l, '定向') >= 0 || index(l, '专属') >= 0 || index(l, '免流') >= 0 || index(l, '咪咕') >= 0 || index(l, '抖音') >= 0 || index(l, '云盘') >= 0);
+		let is_gen = (index(l, '通用') >= 0 || index(l, '国内') >= 0 || index(l, '全国') >= 0 || index(l, '结转') >= 0);
 		let is_summary = (index(l, '合计') >= 0 || index(l, '共计') >= 0 || index(l, '总计') >= 0);
 
-		if (is_voice) {
+		if (is_voice && !is_summary) {
+			let vt = match(l, /(共|总额|含)[^0-9]{0,8}([0-9]+)分钟/);
 			let vu = match(l, /(已使用|已用)[^0-9]{0,10}([0-9]+)分钟/);
 			let vr = match(l, /(剩余|可用|还剩)[^0-9]{0,10}([0-9]+)分钟/);
-			if (vu && (!is_summary || !v_used_hit)) {
-				let v = int(num(vu[2], 0));
-				if (is_summary) { v_used_sum = v; } else { v_used_sum += v; }
-				v_used_hit = true;
-			}
-			if (vr && (!is_summary || !v_rem_hit)) {
-				let v = int(num(vr[2], 0));
-				if (is_summary) { v_rem_sum = v; } else { v_rem_sum += v; }
-				v_rem_hit = true;
+			if (vu && vr) {
+				v_used_sum += int(num(vu[2], 0)); v_used_hit = true;
+				v_rem_sum += int(num(vr[2], 0));  v_rem_hit = true;
+			} else if (vt && vr) {
+				let tv = int(num(vt[2], 0));
+				let rv = int(num(vr[2], 0));
+				v_used_sum += (tv > rv ? tv - rv : 0); v_used_hit = true;
+				v_rem_sum += rv; v_rem_hit = true;
+			} else {
+				if (vu) { v_used_sum += int(num(vu[2], 0)); v_used_hit = true; }
+				if (vr) { v_rem_sum += int(num(vr[2], 0));  v_rem_hit = true; }
 			}
 		}
 
-		if (is_data) {
-			// Match quantity with unit (TB/GB/G/MB/M/KB/K)
+		if (is_data && !is_summary) {
+			// Support both "共X MB,剩余Y MB" (Jiangxi CMCC) and "已用X,剩余Y"
+			let dt = match(l, /(共|总额|总流量)[^0-9]{0,8}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
 			let du = match(l, /(已使用|已用)[^0-9]{0,10}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
 			let dr = match(l, /(剩余|可用|还剩)[^0-9]{0,10}([0-9]+(\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)/);
 
-			if (du) {
-				let mb_u = to_mb(du[2], du[4]);
-				if (mb_u >= 0) {
-					if (is_dir) { d_used_sum += mb_u; d_used_hit = true; }
-					else if (is_gen) { g_used_sum += mb_u; g_used_hit = true; }
-					else { any_used_sum += mb_u; any_used_hit = true; }
-				}
+			let mb_u = -1;
+			let mb_r = -1;
+			if (du) mb_u = to_mb(du[2], du[4]);
+			if (dr) mb_r = to_mb(dr[2], dr[4]);
+			if (mb_u < 0 && dt && mb_r >= 0) {
+				let mb_t = to_mb(dt[2], dt[4]);
+				if (mb_t >= 0) mb_u = (mb_t > mb_r) ? (mb_t - mb_r) : 0;
 			}
-			if (dr) {
-				let mb_r = to_mb(dr[2], dr[4]);
-				if (mb_r >= 0) {
-					if (is_dir) { d_rem_sum += mb_r; d_rem_hit = true; }
-					else if (is_gen) { g_rem_sum += mb_r; g_rem_hit = true; }
-					else { any_rem_sum += mb_r; any_rem_hit = true; }
-				}
+
+			if (mb_u >= 0) {
+				if (is_dir) { d_used_sum += mb_u; d_used_hit = true; }
+				else if (is_gen) { g_used_sum += mb_u; g_used_hit = true; }
+				else { any_used_sum += mb_u; any_used_hit = true; }
+			}
+			if (mb_r >= 0) {
+				if (is_dir) { d_rem_sum += mb_r; d_rem_hit = true; }
+				else if (is_gen) { g_rem_sum += mb_r; g_rem_hit = true; }
+				else { any_rem_sum += mb_r; any_rem_hit = true; }
 			}
 		}
 	}
@@ -400,15 +409,15 @@ function run_query() {
 			return { ok: false, error: st.err };
 		}
 
-		// Poll up to 36s for carrier replies
-		let new_ids = [];
-		let seen_new = {};
-		let combined = '';
-		let first_reply_ts = 0;
+		// Poll up to 42s so ALL concatenated carrier replies (YE + multi-part CXYL) arrive
+		let msg_texts = {};
+		let del_id_set = {};
+		let last_activity_ts = 0;
 		let parsed = null;
 		let elapsed = 0;
+		let combined = '';
 
-		while (elapsed < 36) {
+		while (elapsed < 42) {
 			sleep_s(3);
 			elapsed += 3;
 			let msgs = get_sms_list();
@@ -416,20 +425,31 @@ function run_query() {
 				let mid = '' + (m.id ?? m.idx ?? '');
 				let sender = '' + (m.sender ?? m.from ?? '');
 				let txt = '' + (m.text ?? m.body ?? '');
-				if (mid == '' || existing[mid] || seen_new[mid]) continue;
+				if (mid == '' || existing[mid]) continue;
 				if (index(sender, carrier.prefix) >= 0) {
-					seen_new[mid] = true;
-					push(new_ids, mid);
-					if (!first_reply_ts) first_reply_ts = now_ts();
-					combined += '\n--- FROM ' + sender + ' ---\n' + txt + '\n';
+					if (msg_texts[mid] == null || length(txt) > length(msg_texts[mid])) {
+						msg_texts[mid] = txt;
+						last_activity_ts = now_ts();
+					}
+					if (type(m.ids) == 'array') {
+						for (let sid in m.ids) del_id_set['' + sid] = true;
+					} else {
+						del_id_set[mid] = true;
+					}
 				}
 			}
-			if (combined != '') {
+			let mkeys = keys(msg_texts);
+			if (length(mkeys) > 0) {
+				combined = '';
+				for (let mk in mkeys) {
+					combined += '\n--- ' + mk + ' ---\n' + msg_texts[mk] + '\n';
+				}
 				parsed = parse_billing_text(combined);
-				if (parsed.has_fee && parsed.has_quota) break;
-				if (length(new_ids) >= 2 && (now_ts() - first_reply_ts) >= 6) break;
+				if (parsed.has_fee && parsed.has_quota && (now_ts() - last_activity_ts) >= 9) break;
+				if ((now_ts() - last_activity_ts) >= 15) break;
 			}
 		}
+		let new_ids = keys(del_id_set);
 
 		if (combined == '') {
 			st.err = '等待运营商回复超时，请稍后重试';
