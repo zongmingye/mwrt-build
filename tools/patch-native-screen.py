@@ -265,6 +265,10 @@ typedef struct {
     char voice_used[16];
     char voice_rem[16];
     int  voice_pct;
+    char voice_src[16];
+    char voice_note[96];
+    int  local_voice_min;
+    int  local_voice_calls;
     char gen_used[20];
     char gen_rem[20];
     int  gen_pct;
@@ -507,9 +511,13 @@ static void usage_load_state(int force)
         else if (!strcmp(k, "updated"))     snprintf(g_usg.updated, sizeof(g_usg.updated), "%s", v);
         else if (!strcmp(k, "fee_bal"))     snprintf(g_usg.fee_bal, sizeof(g_usg.fee_bal), "%s", v);
         else if (!strcmp(k, "fee_used"))    snprintf(g_usg.fee_used, sizeof(g_usg.fee_used), "%s", v);
-        else if (!strcmp(k, "voice_used"))  snprintf(g_usg.voice_used, sizeof(g_usg.voice_used), "%s", v);
-        else if (!strcmp(k, "voice_rem"))   snprintf(g_usg.voice_rem, sizeof(g_usg.voice_rem), "%s", v);
-        else if (!strcmp(k, "voice_pct"))   g_usg.voice_pct = atoi(v);
+        else if (!strcmp(k, "voice_used"))        snprintf(g_usg.voice_used, sizeof(g_usg.voice_used), "%s", v);
+        else if (!strcmp(k, "voice_rem"))         snprintf(g_usg.voice_rem, sizeof(g_usg.voice_rem), "%s", v);
+        else if (!strcmp(k, "voice_pct"))         g_usg.voice_pct = atoi(v);
+        else if (!strcmp(k, "voice_src"))         snprintf(g_usg.voice_src, sizeof(g_usg.voice_src), "%s", v);
+        else if (!strcmp(k, "voice_note"))        snprintf(g_usg.voice_note, sizeof(g_usg.voice_note), "%s", v);
+        else if (!strcmp(k, "local_voice_min"))   g_usg.local_voice_min = atoi(v);
+        else if (!strcmp(k, "local_voice_calls")) g_usg.local_voice_calls = atoi(v);
         else if (!strcmp(k, "gen_used"))    snprintf(g_usg.gen_used, sizeof(g_usg.gen_used), "%s", v);
         else if (!strcmp(k, "gen_rem"))     snprintf(g_usg.gen_rem, sizeof(g_usg.gen_rem), "%s", v);
         else if (!strcmp(k, "gen_pct"))     g_usg.gen_pct = atoi(v);
@@ -1240,23 +1248,50 @@ static int draw_sub_usage(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t 
         y += 88;
     }
 
-    /* Card 4: Voice Minutes (h=80) */
-    gfx_glass_card(g, 10, y, 300, 80, 16, 0);
-    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 20, "国内语音通话", th->txt_main, 255, ALIGN_LEFT);
-    if (g_usg.voice_pct >= 0) {
-        char vp[24];
-        snprintf(vp, sizeof(vp), "剩余 %d%%", g_usg.voice_pct);
-        gfx_text_vcenter(g, FONT_UI, 12, 298, y + 20, vp, RGB(52, 211, 153), 250, ALIGN_RIGHT);
+    /* Card 4: Voice Minutes (adaptive: numeric bar vs honest carrier-not-returned state) */
+    if (g_usg.voice_used[0] || g_usg.voice_rem[0]) {
+        int vh = g_usg.voice_note[0] ? 96 : 80;
+        gfx_glass_card(g, 10, y, 300, vh, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 13, 22, y + 20,
+                         !strcmp(g_usg.voice_src, "plan") ? "国内语音 (套餐估算)" : "国内语音通话",
+                         th->txt_main, 255, ALIGN_LEFT);
+        if (g_usg.voice_pct >= 0) {
+            char vp[24];
+            snprintf(vp, sizeof(vp), "剩余 %d%%", g_usg.voice_pct);
+            gfx_text_vcenter(g, FONT_UI, 12, 298, y + 20, vp, RGB(52, 211, 153), 250, ALIGN_RIGHT);
+        }
+        usage_draw_bar(g, 22, y + 36, 276, 10, g_usg.voice_pct >= 0 ? g_usg.voice_pct : 0, RGB(16, 185, 129));
+        {
+            char vu[40], vr[40];
+            snprintf(vu, sizeof(vu), "已用: %s 分钟", g_usg.voice_used[0] ? g_usg.voice_used : "--");
+            snprintf(vr, sizeof(vr), "剩余: %s 分钟", g_usg.voice_rem[0] ? g_usg.voice_rem : "--");
+            gfx_text_vcenter(g, FONT_UI, 12, 22, y + 62, vu, th->txt_sub, 235, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 13, 298, y + 62, vr, RGB(52, 211, 153), 255, ALIGN_RIGHT);
+        }
+        if (g_usg.voice_note[0]) {
+            char vn_fit[120];
+            utf8_fit_px(vn_fit, sizeof(vn_fit), g_usg.voice_note, FONT_UI, 11, 276);
+            gfx_text_vcenter(g, FONT_UI, 11, 22, y + 82, vn_fit, th->txt_muted, 215, ALIGN_LEFT);
+        }
+        y += vh + 8;
+    } else {
+        gfx_glass_card(g, 10, y, 300, 74, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 13, 22, y + 18, "国内语音通话", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 298, y + 18,
+                         g_usg.ok ? "运营商未下发" : "待查询",
+                         g_usg.ok ? RGB(251, 191, 36) : th->txt_muted, 240, ALIGN_RIGHT);
+        {
+            char vn_fit[120], lv[64];
+            utf8_fit_px(vn_fit, sizeof(vn_fit),
+                        g_usg.voice_note[0] ? g_usg.voice_note : "点击右上角「短信查询」获取",
+                        FONT_UI, 12, 276);
+            gfx_text_vcenter(g, FONT_UI, 12, 22, y + 41, vn_fit, th->txt_sub, 235, ALIGN_LEFT);
+            snprintf(lv, sizeof(lv), "本机本月主叫: %d 分钟 (%d 通)",
+                     g_usg.local_voice_min, g_usg.local_voice_calls);
+            gfx_text_vcenter(g, FONT_UI, 11, 22, y + 60, lv, th->txt_muted, 215, ALIGN_LEFT);
+        }
+        y += 82;
     }
-    usage_draw_bar(g, 22, y + 36, 276, 10, g_usg.voice_pct >= 0 ? g_usg.voice_pct : 0, RGB(16, 185, 129));
-    {
-        char vu[40], vr[40];
-        snprintf(vu, sizeof(vu), "已用: %s 分钟", g_usg.voice_used[0] ? g_usg.voice_used : "--");
-        snprintf(vr, sizeof(vr), "剩余: %s 分钟", g_usg.voice_rem[0] ? g_usg.voice_rem : "--");
-        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 62, vu, th->txt_sub, 235, ALIGN_LEFT);
-        gfx_text_vcenter(g, FONT_UI, 13, 298, y + 62, vr, RGB(52, 211, 153), 255, ALIGN_RIGHT);
-    }
-    y += 88;
 
     gfx_text_vcenter(g, FONT_UI, 10, 160, y + 8,
                      "免费短信查话费/语音/流量 · 查询回复自动清理",
