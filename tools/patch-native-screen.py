@@ -1466,6 +1466,24 @@ sleep_anchor = "    nv->pwr_sheet = 0;\n    nv->qr_modal = 0;"
 assert sleep_anchor in s, "missing enter_sleep_screen anchor"
 s = s.replace(sleep_anchor, "    nv->pwr_sheet = 0;\n    nv->qr_modal = 0;\n    nv->sms_popup_open = 0;", 1)
 
+# 7c. Ensure static Alpine musl binary honors OpenWrt /etc/TZ when TZ env is unset
+main_anchor = "int main(int argc, char **argv)\n{\n"
+assert main_anchor in s, "missing main() anchor"
+s = s.replace(main_anchor, main_anchor + """    if (!getenv("TZ") || !*getenv("TZ")) {
+        char tzbuf[64] = "CST-8";
+        FILE *ftz = fopen("/etc/TZ", "r");
+        if (ftz) {
+            if (fgets(tzbuf, sizeof(tzbuf), ftz)) {
+                size_t l = strlen(tzbuf);
+                while (l > 0 && (tzbuf[l - 1] == '\\n' || tzbuf[l - 1] == '\\r' || tzbuf[l - 1] == ' '))
+                    tzbuf[--l] = '\\0';
+            }
+            fclose(ftz);
+        }
+        if (tzbuf[0]) { setenv("TZ", tzbuf, 1); tzset(); }
+    }
+""", 1)
+
 # 8. Poll STK Unix socket in main loop + wake screen on incoming STK prompt + auto-expire SMS popup
 poll_anchor = "        struct pollfd pfds[6];\n        int nfds = 0, idx_t = -1, idx_wp = -1, idx_wms = -1, idx_uev = -1, idx_pmg = -1;"
 assert poll_anchor in s, "missing pollfd anchor"
