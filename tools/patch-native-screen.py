@@ -23,7 +23,7 @@ s = s.replace(inc_anchor, inc_anchor + "\n#include <sys/un.h>\n#include \"json.h
 # 1b. Add SUB_WEATHER, SUB_STK & SUB_DIALER enum values
 m_sub = re.search(r"(SUB_LATENCY\s*=\s*22,[\s\S]*?)(\n\};)", s)
 assert m_sub, "missing SUB_LATENCY enum block"
-s = s[:m_sub.start(2)] + "\n    SUB_CELLOPT    = 96,\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
+s = s[:m_sub.start(2)] + "\n    SUB_USAGE      = 95,\n    SUB_CELLOPT    = 96,\n    SUB_WEATHER    = 97,\n    SUB_STK        = 98,\n    SUB_DIALER     = 99," + s[m_sub.start(2):]
 
 # 2. Add new ACT_* enum values (resilient to new upstream ACT_* items)
 m_act = re.search(r"(ACT_CHPROBE_SELECT_CH,[\s\S]*?)(\n\};)", s)
@@ -58,7 +58,9 @@ s = s[:m_act.start(2)] + """
     ACT_CELLOPT_RUN,
     ACT_CELLOPT_UNLOCK,
     ACT_CELLOPT_LOCK_IDX,
-    ACT_CELLOPT_REFRESH,""" + s[m_act.start(2):]
+    ACT_CELLOPT_REFRESH,
+    ACT_USAGE_QUERY,
+    ACT_USAGE_REFRESH,""" + s[m_act.start(2):]
 
 # 3. Extend ui_nav_t with STK modal + SMS popup state
 nav_anchor = "    char     toast[96];\n    uint32_t toast_until;\n} ui_nav_t;"
@@ -171,6 +173,7 @@ static int draw_sub_dialer(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
 static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
 static int draw_sub_weather(gfx_ctx_t *g, const gfx_theme_t *th);
 static int draw_sub_cellopt(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
+static int draw_sub_usage(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th);
 
 /* -------------------- Weather & OpenClash State Caches -------------------- */
 typedef struct {
@@ -250,6 +253,32 @@ typedef struct {
 
 static cellopt_state_t g_co;
 static time_t          g_co_loaded_at = 0;
+
+typedef struct {
+    int  ok;
+    int  querying;
+    char carrier[32];
+    char dest[16];
+    char updated[16];
+    char fee_bal[20];
+    char fee_used[20];
+    char voice_used[16];
+    char voice_rem[16];
+    int  voice_pct;
+    char gen_used[20];
+    char gen_rem[20];
+    int  gen_pct;
+    int  dir_has;
+    char dir_used[20];
+    char dir_rem[20];
+    int  dir_pct;
+    char local_today[20];
+    char local_month[20];
+    char err[96];
+} usage_state_t;
+
+static usage_state_t g_usg;
+static time_t        g_usg_loaded_at = 0;
 
 typedef struct {
     const char *prov;
@@ -437,6 +466,60 @@ static void cellopt_load_state(int force)
             if (f[12]) g_co.cands[idx].arfcn = atoi(f[12]);
             if (idx + 1 > g_co.cand_cnt) g_co.cand_cnt = idx + 1;
         }
+    }
+    fclose(fp);
+}
+
+static void usage_ctl_async(const char *arg1)
+{
+    if (!arg1 || !*arg1) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/sbin/u60-usage-ctl", "u60-usage-ctl", arg1, (char *)NULL);
+        _exit(1);
+    }
+}
+
+static void usage_load_state(int force)
+{
+    time_t now = time(NULL);
+    if (!force && g_usg_loaded_at && (now - g_usg_loaded_at) < 2) return;
+    g_usg_loaded_at = now;
+    memset(&g_usg, 0, sizeof(g_usg));
+    g_usg.voice_pct = -1;
+    g_usg.gen_pct = -1;
+    g_usg.dir_pct = -1;
+    FILE *fp = fopen("/tmp/u60-usage.ui", "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\\n' || line[l - 1] == '\\r')) line[--l] = '\\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\\0';
+        const char *k = line;
+        const char *v = eq + 1;
+        if (!strcmp(k, "ok"))               g_usg.ok = atoi(v);
+        else if (!strcmp(k, "querying"))    g_usg.querying = atoi(v);
+        else if (!strcmp(k, "carrier"))     snprintf(g_usg.carrier, sizeof(g_usg.carrier), "%s", v);
+        else if (!strcmp(k, "dest"))        snprintf(g_usg.dest, sizeof(g_usg.dest), "%s", v);
+        else if (!strcmp(k, "updated"))     snprintf(g_usg.updated, sizeof(g_usg.updated), "%s", v);
+        else if (!strcmp(k, "fee_bal"))     snprintf(g_usg.fee_bal, sizeof(g_usg.fee_bal), "%s", v);
+        else if (!strcmp(k, "fee_used"))    snprintf(g_usg.fee_used, sizeof(g_usg.fee_used), "%s", v);
+        else if (!strcmp(k, "voice_used"))  snprintf(g_usg.voice_used, sizeof(g_usg.voice_used), "%s", v);
+        else if (!strcmp(k, "voice_rem"))   snprintf(g_usg.voice_rem, sizeof(g_usg.voice_rem), "%s", v);
+        else if (!strcmp(k, "voice_pct"))   g_usg.voice_pct = atoi(v);
+        else if (!strcmp(k, "gen_used"))    snprintf(g_usg.gen_used, sizeof(g_usg.gen_used), "%s", v);
+        else if (!strcmp(k, "gen_rem"))     snprintf(g_usg.gen_rem, sizeof(g_usg.gen_rem), "%s", v);
+        else if (!strcmp(k, "gen_pct"))     g_usg.gen_pct = atoi(v);
+        else if (!strcmp(k, "dir_has"))     g_usg.dir_has = atoi(v);
+        else if (!strcmp(k, "dir_used"))    snprintf(g_usg.dir_used, sizeof(g_usg.dir_used), "%s", v);
+        else if (!strcmp(k, "dir_rem"))     snprintf(g_usg.dir_rem, sizeof(g_usg.dir_rem), "%s", v);
+        else if (!strcmp(k, "dir_pct"))     g_usg.dir_pct = atoi(v);
+        else if (!strcmp(k, "local_today")) snprintf(g_usg.local_today, sizeof(g_usg.local_today), "%s", v);
+        else if (!strcmp(k, "local_month")) snprintf(g_usg.local_month, sizeof(g_usg.local_month), "%s", v);
+        else if (!strcmp(k, "err"))         snprintf(g_usg.err, sizeof(g_usg.err), "%s", v);
     }
     fclose(fp);
 }
@@ -1052,6 +1135,135 @@ static int draw_sub_cellopt(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
     return y + card_h + 12;
 }
 
+static void usage_draw_bar(gfx_ctx_t *g, int x, int y, int w, int h, int rem_pct, uint32_t fg)
+{
+    gfx_round_rect(g, x, y, w, h, h / 2, RGB(30, 41, 59), 210, RGB(255, 255, 255), 25);
+    int pct = rem_pct;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    int fw = (w * pct) / 100;
+    if (fw > 0 && fw < h) fw = h;
+    if (fw > 0)
+        gfx_round_rect(g, x, y, fw, h, h / 2, fg, 235, fg, 255);
+}
+
+static int draw_sub_usage(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
+{
+    (void)s;
+    usage_load_state(0);
+    int y = 70;
+    int is_q = g_usg.querying;
+
+    /* Card 1: Balance & Monthly Spend + Free SMS Query Button (h=98) */
+    gfx_glass_card(g, 10, y, 300, 98, 16, g_usg.ok || is_q);
+    {
+        char cpill[48];
+        snprintf(cpill, sizeof(cpill), "%s · %s",
+                 g_usg.carrier[0] ? g_usg.carrier : "运营商",
+                 g_usg.dest[0] ? g_usg.dest : "10086");
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 22, cpill, RGB(125, 211, 252), 245, ALIGN_LEFT);
+
+        gfx_round_rect(g, 212, y + 9, 88, 26, 13,
+                       is_q ? RGB(71, 85, 105) : th->accent,
+                       235, RGB(255, 255, 255), 55);
+        gfx_text_vcenter(g, FONT_UI, 11, 256, y + 22,
+                         is_q ? "查询中..." : "短信查询",
+                         RGB(255, 255, 255), 255, ALIGN_CENTER);
+        if (!is_q) gfx_hit_add(g, 206, y + 5, 98, 34, ACT_USAGE_QUERY, 0);
+    }
+
+    if (g_usg.fee_bal[0]) {
+        char bal[32];
+        snprintf(bal, sizeof(bal), "¥%s", g_usg.fee_bal);
+        gfx_text_vcenter(g, FONT_UI, 24, 22, y + 60, bal, RGB(52, 211, 153), 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 83, "当前话费余额", th->txt_muted, 220, ALIGN_LEFT);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 14, 22, y + 62,
+                         g_usg.err[0] ? g_usg.err : "点击右上角「短信查询」获取",
+                         g_usg.err[0] ? RGB(252, 165, 165) : th->txt_muted, 240, ALIGN_LEFT);
+    }
+
+    if (g_usg.fee_used[0]) {
+        char used[36];
+        snprintf(used, sizeof(used), "本月消费 ¥%s", g_usg.fee_used);
+        gfx_text_vcenter(g, FONT_UI, 12, 298, y + 56, used, RGB(253, 224, 71), 250, ALIGN_RIGHT);
+    }
+    if (g_usg.updated[0]) {
+        char upd[32];
+        snprintf(upd, sizeof(upd), "更新于 %s", g_usg.updated);
+        gfx_text_vcenter(g, FONT_UI, 11, 298, y + 80, upd, th->txt_muted, 215, ALIGN_RIGHT);
+    }
+    y += 106;
+
+    /* Card 2: Domestic General Data (h=98) */
+    gfx_glass_card(g, 10, y, 300, 98, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 20, "国内通用流量", th->txt_main, 255, ALIGN_LEFT);
+    if (g_usg.gen_pct >= 0) {
+        char pct[24];
+        snprintf(pct, sizeof(pct), "剩余 %d%%", g_usg.gen_pct);
+        gfx_text_vcenter(g, FONT_UI, 12, 298, y + 20, pct, RGB(56, 189, 248), 250, ALIGN_RIGHT);
+    }
+    usage_draw_bar(g, 22, y + 36, 276, 10, g_usg.gen_pct >= 0 ? g_usg.gen_pct : 0, RGB(14, 165, 233));
+    {
+        char gu[36], gr[36];
+        snprintf(gu, sizeof(gu), "已用: %s", g_usg.gen_used[0] ? g_usg.gen_used : "--");
+        snprintf(gr, sizeof(gr), "剩余: %s", g_usg.gen_rem[0] ? g_usg.gen_rem : "--");
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 62, gu, th->txt_sub, 235, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 13, 298, y + 62, gr, RGB(56, 189, 248), 255, ALIGN_RIGHT);
+
+        char loc[72], loc_fit[72];
+        snprintf(loc, sizeof(loc), "本机统计: 今日 %s · 本月 %s",
+                 g_usg.local_today[0] ? g_usg.local_today : "-",
+                 g_usg.local_month[0] ? g_usg.local_month : "-");
+        utf8_fit_px(loc_fit, sizeof(loc_fit), loc, FONT_UI, 11, 276);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 83, loc_fit, th->txt_muted, 215, ALIGN_LEFT);
+    }
+    y += 106;
+
+    /* Card 3: Directional / Exclusive Data (shown when carrier reports it, h=80) */
+    if (g_usg.dir_has) {
+        gfx_glass_card(g, 10, y, 300, 80, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 13, 22, y + 20, "定向 / 专属流量", th->txt_main, 255, ALIGN_LEFT);
+        if (g_usg.dir_pct >= 0) {
+            char dp[24];
+            snprintf(dp, sizeof(dp), "剩余 %d%%", g_usg.dir_pct);
+            gfx_text_vcenter(g, FONT_UI, 12, 298, y + 20, dp, RGB(192, 132, 252), 250, ALIGN_RIGHT);
+        }
+        usage_draw_bar(g, 22, y + 36, 276, 10, g_usg.dir_pct >= 0 ? g_usg.dir_pct : 0, RGB(168, 85, 247));
+        {
+            char du[36], dr[36];
+            snprintf(du, sizeof(du), "已用: %s", g_usg.dir_used[0] ? g_usg.dir_used : "--");
+            snprintf(dr, sizeof(dr), "剩余: %s", g_usg.dir_rem[0] ? g_usg.dir_rem : "--");
+            gfx_text_vcenter(g, FONT_UI, 12, 22, y + 62, du, th->txt_sub, 235, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 13, 298, y + 62, dr, RGB(192, 132, 252), 255, ALIGN_RIGHT);
+        }
+        y += 88;
+    }
+
+    /* Card 4: Voice Minutes (h=80) */
+    gfx_glass_card(g, 10, y, 300, 80, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 20, "国内语音通话", th->txt_main, 255, ALIGN_LEFT);
+    if (g_usg.voice_pct >= 0) {
+        char vp[24];
+        snprintf(vp, sizeof(vp), "剩余 %d%%", g_usg.voice_pct);
+        gfx_text_vcenter(g, FONT_UI, 12, 298, y + 20, vp, RGB(52, 211, 153), 250, ALIGN_RIGHT);
+    }
+    usage_draw_bar(g, 22, y + 36, 276, 10, g_usg.voice_pct >= 0 ? g_usg.voice_pct : 0, RGB(16, 185, 129));
+    {
+        char vu[40], vr[40];
+        snprintf(vu, sizeof(vu), "已用: %s 分钟", g_usg.voice_used[0] ? g_usg.voice_used : "--");
+        snprintf(vr, sizeof(vr), "剩余: %s 分钟", g_usg.voice_rem[0] ? g_usg.voice_rem : "--");
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 62, vu, th->txt_sub, 235, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 13, 298, y + 62, vr, RGB(52, 211, 153), 255, ALIGN_RIGHT);
+    }
+    y += 88;
+
+    gfx_text_vcenter(g, FONT_UI, 10, 160, y + 8,
+                     "免费短信查话费/语音/流量 · 查询回复自动清理",
+                     th->txt_muted, 210, ALIGN_CENTER);
+    return y + 24;
+}
+
 static int draw_sub_stk(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
 {
     int y = 70;
@@ -1479,6 +1691,15 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         show_toast(nv, "正在切换目标小区...", now_ms);
         break;
     }
+    case ACT_USAGE_QUERY:
+        usage_ctl_async("query");
+        g_usg_loaded_at = 0;
+        show_toast(nv, "已发查询短信，约 10-20 秒更新...", now_ms);
+        break;
+    case ACT_USAGE_REFRESH:
+        usage_ctl_async("refresh-ui");
+        g_usg_loaded_at = 0;
+        break;
     case ACT_CLOSE_MODAL:""", 1)
 
 # 6b. Add Dialpad shortcut card at top of SUB_VOICE_LOG
@@ -1584,11 +1805,11 @@ s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
 
 title_anchor = '    case SUB_BARK:      title = "消息推送"; break;'
 assert title_anchor in s, "missing SUB_BARK title anchor"
-s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_CELLOPT:   title = "智能择优锁小区"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
+s = s.replace(title_anchor, '    case SUB_BARK:      title = "消息推送"; break;\n    case SUB_USAGE:     title = "话费与套餐余量"; break;\n    case SUB_CELLOPT:   title = "智能择优锁小区"; break;\n    case SUB_WEATHER:   title = "天气预报"; break;\n    case SUB_STK:       title = "SIM 卡应用 (STK)"; break;\n    case SUB_DIALER:    title = "拨号盘"; break;', 1)
 
 disp_anchor = "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;"
 assert disp_anchor in s, "missing SUB_VOICE_LOG dispatch anchor"
-s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_CELLOPT:    end_y = draw_sub_cellopt(g, s, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
+s = s.replace(disp_anchor, "    case SUB_VOICE_LOG:  end_y = draw_sub_voice_log(g, s, nv, th); break;\n    case SUB_USAGE:      end_y = draw_sub_usage(g, s, th); break;\n    case SUB_CELLOPT:    end_y = draw_sub_cellopt(g, s, th); break;\n    case SUB_WEATHER:    end_y = draw_sub_weather(g, th); break;\n    case SUB_STK:        end_y = draw_sub_stk(g, s, th); break;\n    case SUB_DIALER:     end_y = draw_sub_dialer(g, s, nv, th); break;", 1)
 
 # 6c2. Add Cards 5/6/7 in draw_sub_tools(): SIM 卡应用 (STK), 天气预报, OpenClash 代理
 tools_end_anchor = """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN_SUB, SUB_VOICE_LOG);
@@ -1646,14 +1867,39 @@ s = s.replace(tools_end_anchor, """    gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN
     }
     gfx_chevron_right(g, 293.0f, 671.0f, 3.6f, th->txt_muted, 210);
     gfx_hit_add(g, 10, 634, 300, 74, ACT_OPEN_SUB, SUB_CELLOPT);
-    return 716;""", 1)
 
-# 6c3. Auto-refresh Weather & CellOpt when opening their subpages
+    /* Card 8: Carrier Balance, Voice & Data Quota (y=716, h=74) */
+    usage_load_state(0);
+    gfx_glass_card(g, 10, 716, 300, 74, 16, g_usg.ok);
+    gfx_round_rect(g, 22, 737, 32, 32, 8, RGB(236, 72, 153), 225, RGB(255, 255, 255), 40);
+    gfx_text_vcenter(g, FONT_UI, 15, 38, 753, "¥", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    gfx_text_vcenter(g, FONT_UI, 14, 64, 744, "话费与套餐余量", th->txt_main, 255, ALIGN_LEFT);
+    {
+        char usub[80], ufit[80];
+        if (g_usg.ok && (g_usg.fee_bal[0] || g_usg.gen_rem[0]))
+            snprintf(usub, sizeof(usub), "余¥%s · 流量%s · 语音%s分",
+                     g_usg.fee_bal[0] ? g_usg.fee_bal : "--",
+                     g_usg.gen_rem[0] ? g_usg.gen_rem : "--",
+                     g_usg.voice_rem[0] ? g_usg.voice_rem : "--");
+        else if (g_usg.querying)
+            snprintf(usub, sizeof(usub), "正在查询话费与余量...");
+        else
+            snprintf(usub, sizeof(usub), "免费短信查话费、语音与流量 ›");
+        utf8_fit_px(ufit, sizeof(ufit), usub, FONT_UI, 12, 220);
+        gfx_text_vcenter(g, FONT_UI, 12, 64, 766, ufit,
+                         g_usg.ok ? RGB(244, 114, 182) : th->txt_sub, 240, ALIGN_LEFT);
+    }
+    gfx_chevron_right(g, 293.0f, 753.0f, 3.6f, th->txt_muted, 210);
+    gfx_hit_add(g, 10, 716, 300, 74, ACT_OPEN_SUB, SUB_USAGE);
+    return 798;""", 1)
+
+# 6c3. Auto-refresh Weather, CellOpt & Usage when opening their subpages
 open_sub_anchor = "        if (param == SUB_SMS || param == SUB_TOOLS) state_request_sms_refresh();"
 assert open_sub_anchor in s, "missing ACT_OPEN_SUB anchor"
 s = s.replace(open_sub_anchor, open_sub_anchor + """
         if (param == SUB_WEATHER) { g_wx_pick_city = 0; if (!g_wx.ok) wx_ctl_async("refresh", NULL); }
-        if (param == SUB_CELLOPT) { g_co_loaded_at = 0; cellopt_ctl_async("refresh-ui", NULL); }""", 1)
+        if (param == SUB_CELLOPT) { g_co_loaded_at = 0; cellopt_ctl_async("refresh-ui", NULL); }
+        if (param == SUB_USAGE) { g_usg_loaded_at = 0; usage_ctl_async("refresh-ui"); }""", 1)
 
 # 6d. Enhance draw_call_modal: add In-Call DTMF keypad + green Answer button + USB headset status
 call_start_anchor = "    gfx_glass_card(g, 16, 74, 288, 330, 24, 1);"
@@ -1781,7 +2027,7 @@ assert sms_wake_anchor in s, "missing wake_sms anchor"
 s = s.replace(sms_wake_anchor, """                if (wake_sms) {
                     st.sms_pend_until = ms_deadline(now, 1800);
                     state_request_sms_refresh();
-                    if (!wake_call && !nv.stk_open) {
+                    if (!wake_call && !nv.stk_open && access("/tmp/.u60-usage-querying", F_OK) != 0) {
                         nv.sms_popup_open = 1;
                         nv.sms_popup_until = ms_deadline(now, 22000);
                     }
