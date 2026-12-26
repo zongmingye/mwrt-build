@@ -1,0 +1,13 @@
+{
+	"admin/modem/cellopt": {
+		"title": "智能择优锁小区",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "u60/cellopt"
+		},
+		"depends": {
+			"acl": [ "luci-app-u60-cellopt" ]
+		}
+	}
+}
