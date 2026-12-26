@@ -79,7 +79,7 @@ if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_WIREGUARD="; then
 else
     ok "Zero CONFIG_WIREGUARD bloat in kernel"
 fi
-MODE_POFF=$(od -An -tx1 /proc/device-tree/reboot-mode/mode-poweroff 2>/dev/null | tr -d ' \n')
+MODE_POFF=$(hexdump -ve '1/1 "%02x"' /proc/device-tree/reboot-mode/mode-poweroff 2>/dev/null || true)
 if [ "$MODE_POFF" = "00000020" ]; then
     ok "DTB reboot-mode/mode-poweroff=0x20 present"
 else
@@ -119,14 +119,21 @@ if [ "${ROOT_FREE_MB:-0}" -ge 300 ]; then
 else
     warn "Low OverlayFS root space (${ROOT_FREE_MB:-0} MiB free)"
 fi
-if [ -f /data/efs-backup/SHA256SUMS ] && [ -s /data/efs-backup/modemst1.bin ] && [ -s /data/efs-backup/modemst2.bin ]; then
-    if (cd /data/efs-backup && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-        ok "Factory EFS golden backup verified (/data/efs-backup/ SHA-256 OK)"
+EFS_BAK_DIR=""
+for _ed in /data/openwrt-custom/state/efs-backup /data/efs-backup; do
+    if [ -f "$_ed/SHA256SUMS" ] && [ -s "$_ed/modemst1.bin" ] && [ -s "$_ed/modemst2.bin" ]; then
+        EFS_BAK_DIR="$_ed"
+        break
+    fi
+done
+if [ -n "$EFS_BAK_DIR" ]; then
+    if (cd "$EFS_BAK_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+        ok "Factory EFS golden backup verified ($EFS_BAK_DIR/ SHA-256 OK)"
     else
-        fail "Factory EFS backup checksum mismatch!"
+        fail "Factory EFS backup checksum mismatch ($EFS_BAK_DIR)!"
     fi
 else
-    warn "No factory EFS backup in /data/efs-backup/"
+    warn "No factory EFS backup in /data/openwrt-custom/state/efs-backup or /data/efs-backup"
 fi
 
 # ------------------------------------------------------------------
