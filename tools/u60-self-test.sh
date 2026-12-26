@@ -278,13 +278,13 @@ else
     warn "wlan2 AP down or hostapd not running"
 fi
 if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "bbr" ] && \
-   [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "8388608" ] && \
-   [ "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')" = "8388608" ] && \
+   [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "6291456" ] && \
+   [ "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')" = "4194304" ] && \
    [ "$(sysctl -n net.ipv4.tcp_ecn 2>/dev/null)" = "1" ] && \
    [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" = "0" ] && \
    [ "$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)" = "16384" ] && \
    [ "$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null)" = "3" ]; then
-    ok "TCP BBR + 8MB rmem/wmem + ECN=1 + smooth pacing (120/110, autocork=0, TFO=3)"
+    ok "TCP BBR + 6MB rmem / 4MB wmem + ECN=1 + smooth pacing (120/110, autocork=0)"
 else
     fail "TCP tuning incomplete (re-run /usr/sbin/u60-net-opt)"
 fi
