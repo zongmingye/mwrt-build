@@ -203,8 +203,12 @@ function get_modem_lock() {
 
 function read_location_city(tac) {
 	let wx = fs.readfile(WX_STATE_F) ?? '';
-	let m = match(wx, /(?:^|\n)city=([^\r\n]+)/);
-	if (m && trim(m[1]) != '') return trim(m[1]);
+	for (let l in split(wx, '\n')) {
+		if (substr(l, 0, 5) == 'city=') {
+			let cv = trim(substr(l, 5));
+			if (cv != '') return cv;
+		}
+	}
 	let ipj = read_json(IPCHECK_JSON, null);
 	if (ipj && type(ipj) == 'object') {
 		let prov = trim('' + (ipj.province ?? ''));
