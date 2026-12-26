@@ -41,6 +41,14 @@ if [ -z "$BLOAT" ]; then ok "Zero unwanted BT/OpenClash/Mihomo/NFC files"; else 
 for proc in u60-screen-ui u60-stk-cat u60-usb-headset u60-weather-ctl; do
     if pidof "$proc" >/dev/null 2>&1; then ok "Daemon running: $proc (PID $(pidof $proc))"; else fail "Daemon NOT running: $proc"; fi
 done
+SYS_TZ=$(tr -d '\r\n' < /etc/TZ 2>/dev/null || echo "")
+SCR_PID=$(pidof u60-screen-ui | awk '{print $1}')
+SCR_TZ=$(tr '\0' '\n' < "/proc/${SCR_PID:-0}/environ" 2>/dev/null | sed -n 's/^TZ=//p' | head -n 1)
+if [ -n "$SYS_TZ" ] && [ "$SCR_TZ" = "$SYS_TZ" ]; then
+    ok "Screen UI timezone synced (TZ=$SCR_TZ, local=$(date '+%H:%M:%S'))"
+else
+    fail "Screen UI timezone mismatch (sys=/etc/TZ='$SYS_TZ', u60-screen-ui TZ='$SCR_TZ')"
+fi
 if grep -q "/tmp/u60-stk-cat.sock" /proc/net/unix && [ "$(grep -c '/tmp/u60-stk-cat.sock' /proc/net/unix)" -ge 2 ]; then
     ok "u60-screen-ui <-> u60-stk-cat Unix socket ESTABLISHED"
 else
