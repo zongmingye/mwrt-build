@@ -1,0 +1,16 @@
+{
+	"luci-u60-zram": {
+		"description": "Allow LuCI System > ZRam Settings to read live kernel zram0 stats and swappiness",
+		"read": {
+			"file": {
+				"/sys/block/zram0/disksize": [ "read" ],
+				"/sys/block/zram0/comp_algorithm": [ "read" ],
+				"/sys/block/zram0/mm_stat": [ "read" ],
+				"/proc/sys/vm/swappiness": [ "read" ]
+			},
+			"ubus": {
+				"file": [ "read" ]
+			}
+		}
+	}
+}
