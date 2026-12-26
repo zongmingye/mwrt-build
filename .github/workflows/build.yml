@@ -124,6 +124,17 @@ jobs:
                       )
                       p.write_text(s.replace('exec /bin/busybox poweroff -f "$@"', inject, 1), 'utf-8')
                       print('Patched', p)
+          for p in [Path('rootfs-overlay/etc/init.d/u60-screen'), Path('scripts/rootfs-overlay/etc/init.d/u60-screen')]:
+              if p.is_file():
+                  s = p.read_text('utf-8')
+                  if 'procd_set_param env TZ=' not in s and 'procd_set_param command /usr/sbin/u60-screen-ui' in s:
+                      s = s.replace(
+                          'procd_set_param command /usr/sbin/u60-screen-ui',
+                          'local _tz; _tz="$(tr -d "\\r\\n" < /etc/TZ 2>/dev/null)"; [ -n "$_tz" ] || _tz="CST-8"\n\tprocd_set_param env TZ="$_tz"\n\tprocd_set_param command /usr/sbin/u60-screen-ui',
+                          1
+                      )
+                      p.write_text(s, 'utf-8')
+                      print('Patched TZ env in', p)
           PYPOFF
 
           # 1c. Add u60-stk-cat & u60-usb-headset procd init scripts
@@ -135,7 +146,11 @@ jobs:
           USE_PROCD=1
 
           start_service() {
+              local _tz
+              _tz="$(tr -d '\r\n' < /etc/TZ 2>/dev/null)"
+              [ -n "$_tz" ] || _tz="CST-8"
               procd_open_instance
+              procd_set_param env TZ="$_tz"
               procd_set_param command /usr/sbin/u60-stk-cat -v
               procd_set_param stdout 1
               procd_set_param stderr 1
