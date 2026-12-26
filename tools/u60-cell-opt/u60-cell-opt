@@ -24,6 +24,10 @@ const LOG_FILE       = '/tmp/u60-cell-opt.log';
 const LOCK_DIR       = '/tmp/u60-cell-opt.runlock';
 const MODEM_LOCK_F   = STATE_DIR + '/modem-lock.json';
 const CELL_LOCK_FL   = '/tmp/u60-cell-lock.flock';
+const UI_FILE        = '/tmp/u60-cell-opt.ui';
+const WX_STATE_F     = '/tmp/u60-weather.state';
+const IPCHECK_JSON   = '/tmp/u60-ipcheck.json';
+const SPEED_EVENTS   = '/var/run/luci-speedtest/events.ndjson';
 
 const DL_URL_1 = 'http://yun.mcloud.139.com/hongseyunpan/2.43G.zip';
 const DL_URL_2 = 'http://download.taobaocdn.com/wireless/taobao4android/latest/701483.apk';
@@ -186,12 +190,116 @@ function load_state() {
 	return st;
 }
 
+function read_location_city(tac) {
+	let wx = fs.readfile(WX_STATE_F) ?? '';
+	let m = match(wx, /(?:^|\n)city=([^\r\n]+)/);
+	if (m && trim(m[1]) != '') return trim(m[1]);
+	let ipj = read_json(IPCHECK_JSON, null);
+	if (ipj && type(ipj) == 'object') {
+		let prov = trim('' + (ipj.province ?? ''));
+		let city = trim('' + (ipj.city ?? ''));
+		if (prov != '' && city != '' && prov != city) return prov + '·' + city;
+		if (city != '') return city;
+		if (prov != '') return prov;
+	}
+	return (tac && tac != '') ? ('TAC ' + tac) : '未知位置';
+}
+
+function read_ext_speedtest() {
+	let raw = fs.readfile(SPEED_EVENTS) ?? '';
+	if (!raw) return null;
+	let lines = split(raw, '\n');
+	let last = null;
+	for (let l in lines) {
+		if (index(l, '"phase":"result"') >= 0) {
+			try {
+				let j = json(l);
+				if (j && j.phase == 'result') last = j;
+			} catch (e) {}
+		}
+	}
+	if (!last) return null;
+	let node = trim('' + (last.node ?? last.city ?? ''));
+	let dl = num(last.dl_avg, 0);
+	let pk = num(last.dl_peak, 0);
+	return {
+		node: node != '' ? replace(node, /[\r\n|=]/g, ' ') : '外网测速',
+		dl: sprintf('%.1f', dl),
+		peak: sprintf('%.1f', pk)
+	};
+}
+
+function export_ui_state(st, snap_opt) {
+	let snap = snap_opt ?? get_modem_snap();
+	let ml = get_modem_lock();
+	let m = (snap && snap.modem) ? snap.modem : {};
+	let tac = '' + (m.tac ?? '');
+	let city = read_location_city(tac);
+	let ext = read_ext_speedtest();
+	let w = (st && st.winner && type(st.winner) == 'object') ? st.winner : null;
+	let mode = ml.nr_locked ? 'locked' : (st.mode ?? 'auto');
+	let updated = st.last_opt_ts ? fmt_time(st.last_opt_ts) : '';
+	if (length(updated) >= 19) updated = substr(updated, 11, 8);
+
+	let out = [
+		'ok=1',
+		'optimizing=' + (st.optimizing ? '1' : '0'),
+		'mode=' + mode,
+		'city=' + replace(city, /[\r\n=]/g, ' '),
+		'ext_node=' + (ext ? ext.node : ''),
+		'ext_dl=' + (ext ? ext.dl : ''),
+		'ext_peak=' + (ext ? ext.peak : ''),
+		'live_rat=' + (m.rat ?? '-'),
+		'live_band=' + (m.band ?? '-'),
+		'live_bw=' + int(num(m.bandwidth_mhz, 0)),
+		'live_pci=' + int(num(m.pci, 0)),
+		'live_arfcn=' + int(num(m.arfcn, 0)),
+		'live_rsrp=' + (m.rsrp != null ? sprintf('%.1f', num(m.rsrp, -140)) : '-'),
+		'live_sinr=' + (m.sinr != null ? sprintf('%.1f', num(m.sinr, 0)) : '-'),
+		'locked_pci=' + int(num(ml.nr_pci, 0)),
+		'rec_label=' + (w ? replace('' + (w.label ?? ''), /[\r\n=]/g, ' ') : ''),
+		'rec_pci=' + (w ? int(num(w.pci, 0)) : 0),
+		'rec_arfcn=' + (w ? int(num(w.arfcn, 0)) : 0),
+		'rec_band=' + (w ? (w.band ?? '') : ''),
+		'rec_bw=' + (w ? int(num(w.bw, 0)) : 0),
+		'rec_dl=' + (w ? sprintf('%.1f', num(w.dl_mbps, 0)) : ''),
+		'rec_ping=' + (w ? sprintf('%.1f', num(w.ping_ms, 0)) : ''),
+		'rec_score=' + (w ? sprintf('%.1f', num(w.score, 0)) : ''),
+		'reason=' + replace('' + (st.last_reason ?? ''), /[\r\n=]/g, ' '),
+		'updated=' + updated
+	];
+
+	let cands = (st && type(st.candidates) == 'array') ? st.candidates : [];
+	let cnt = length(cands) > 6 ? 6 : length(cands);
+	push(out, 'cand_cnt=' + cnt);
+	for (let i = 0; i < cnt; i++) {
+		let c = cands[i] ?? {};
+		let clbl = replace('' + (c.label ?? ('PCI ' + (c.pci ?? 0))), /[\r\n|=]/g, ' ');
+		let cband = replace('' + (c.band ?? ''), /[\r\n|=]/g, ' ');
+		let ctype = '' + (c.type ?? 'locked');
+		let crsrp = (c.rsrp != null) ? sprintf('%.1f', num(c.rsrp, -140)) : '-';
+		let csinr = (c.sinr != null) ? sprintf('%.1f', num(c.sinr, 0)) : '-';
+		let cdl = sprintf('%.1f', num(c.dl_mbps, 0));
+		let cping = sprintf('%.1f', num(c.ping_ms, 0));
+		let cscore = sprintf('%.1f', num(c.score, 0));
+		let cstat = '' + (c.status ?? 'ok');
+		let csel = c.selected ? '1' : '0';
+		push(out, sprintf('c%d=%s|%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%d|%d',
+			i, ctype, clbl, cband, int(num(c.bw, 0)), crsrp, csinr,
+			cdl, cping, cscore, cstat, csel, int(num(c.pci, 0)), int(num(c.arfcn, 0))));
+	}
+	let tmp = UI_FILE + '.tmp.' + MY_PID;
+	fs.writefile(tmp, join('\n', out) + '\n');
+	fs.rename(tmp, UI_FILE);
+}
+
 function save_state(st, persist) {
 	write_json_atomic(STATE_TMP, st);
 	if (persist) {
 		fs.mkdir(STATE_DIR, 0o755);
 		write_json_atomic(STATE_PERSIST, st);
 	}
+	export_ui_state(st, null);
 }
 
 function acquire_lock() {
@@ -738,6 +846,8 @@ function run_daemon() {
 	let boot_st = get_modem_snap();
 	if (!boot_state.optimizing && boot_ml.nr_locked && (!boot_st || !boot_st.modem || !boot_st.modem.registered || !boot_st.wan || !boot_st.wan.ipv4)) {
 		do_unlock('启动保护：锁小区状态下无网络/无 IP', true);
+	} else {
+		export_ui_state(boot_state, boot_st);
 	}
 
 	let oos_sec = 0;
@@ -756,6 +866,9 @@ function run_daemon() {
 
 		let snap = get_modem_snap();
 		if (!snap || !snap.modem) continue;
+
+		// Keep touchscreen summary fresh every 15s
+		export_ui_state(st, snap);
 
 		// Never disturb active voice calls
 		if (snap.voice_state && snap.voice_state != 'idle') continue;
@@ -895,9 +1008,98 @@ function build_status_json() {
 	};
 }
 
+function lock_candidate_idx(idx) {
+	if (!acquire_lock()) return { ok: false, error: 'already_running' };
+	try {
+		let st = load_state();
+		let cands = (st && type(st.candidates) == 'array') ? st.candidates : [];
+		if (idx < 0 || idx >= length(cands)) {
+			release_lock();
+			return { ok: false, error: 'invalid_index' };
+		}
+		let c = cands[idx];
+		if (c.type == 'auto') {
+			for (let x in cands) x.selected = false;
+			c.selected = true;
+			sh_out('u60-ctl unlock-cell >/dev/null 2>&1');
+			let fs_snap = wait_for_auto_wan(14);
+			sh_out('/usr/sbin/u60-net-opt >/dev/null 2>&1');
+			st.mode = 'auto';
+			st.winner = c;
+			st.last_reason = '小屏切换至 AUTO 自动模式';
+			st.last_unlock_ts = now_ts();
+			save_state(st, true);
+			export_ui_state(st, fs_snap);
+			append_log('小屏切换至 AUTO 自动模式');
+			release_lock();
+			return { ok: true, state: st };
+		}
+		let pci = int(num(c.pci, 0));
+		let arfcn = int(num(c.arfcn, 0));
+		let bnum = int(num(c.band_num, 0));
+		if (bnum <= 0) {
+			let bm = match('' + (c.band ?? ''), /n([0-9]+)/);
+			bnum = bm ? int(bm[1], 10) : 41;
+		}
+		let scs = int(num(c.scs, scs_for_band(bnum)));
+		if (pci <= 0 || arfcn <= 0) {
+			release_lock();
+			return { ok: false, error: 'invalid_cell' };
+		}
+		append_log(sprintf('小屏手动切换锁定: PCI %d @ %d (n%d)', pci, arfcn, bnum));
+		let lo = sh_out(sprintf('u60-ctl lock-cell NR5G %d %d %d %d 2>/dev/null', pci, arfcn, scs, bnum));
+		let lj = null;
+		try { lj = json(lo); } catch (e) {}
+		if (!lj || !lj.ok) {
+			release_lock();
+			return { ok: false, error: 'lock_failed' };
+		}
+		let camp = wait_for_locked_camp(pci, arfcn, 24);
+		sh_out('/usr/sbin/u60-net-opt >/dev/null 2>&1');
+		if (!camp.ok) {
+			sh_out('u60-ctl unlock-cell >/dev/null 2>&1');
+			let back = wait_for_auto_wan(14);
+			sh_out('/usr/sbin/u60-net-opt >/dev/null 2>&1');
+			append_log(sprintf('小屏锁定 PCI %d 失败，已回退 AUTO', pci));
+			export_ui_state(st, back);
+			release_lock();
+			return { ok: false, error: 'uncampable' };
+		}
+		for (let x in cands) x.selected = false;
+		c.selected = true;
+		st.mode = 'locked';
+		st.winner = c;
+		st.last_reason = sprintf('小屏已锁定 PCI %d @ %d (%s)', pci, arfcn, c.band ?? ('n' + bnum));
+		if (st.baseline && camp.snap && camp.snap.modem) {
+			st.baseline.pci = int(num(camp.snap.modem.pci, pci));
+			st.baseline.arfcn = int(num(camp.snap.modem.arfcn, arfcn));
+			st.baseline.rsrp = num(camp.snap.modem.rsrp, st.baseline.rsrp);
+			st.baseline.sinr = camp.snap.modem.sinr != null ? num(camp.snap.modem.sinr, 0) : st.baseline.sinr;
+		}
+		save_state(st, true);
+		export_ui_state(st, camp.snap);
+		append_log(st.last_reason);
+		release_lock();
+		return { ok: true, state: st };
+	} catch (err) {
+		release_lock();
+		return { ok: false, error: '' + err };
+	}
+}
+
 let cmd = ARGV[0] ?? 'status';
 if (cmd == 'status') {
-	print(sprintf('%J\n', build_status_json()));
+	let res = build_status_json();
+	export_ui_state(res.state, null);
+	print(sprintf('%J\n', res));
+} else if (cmd == 'refresh-ui') {
+	let st = load_state();
+	export_ui_state(st, null);
+	print('{"ok":true}\n');
+} else if (cmd == 'lock-idx') {
+	let r = lock_candidate_idx(int(num(ARGV[1], -1)));
+	print(sprintf('%J\n', r));
+	exit(r.ok ? 0 : 1);
 } else if (cmd == 'optimize') {
 	let force = (ARGV[1] == '--force');
 	let r = run_optimize(force ? '手动触发择优测速' : '自动触发择优测速', force);
@@ -921,6 +1123,6 @@ if (cmd == 'status') {
 } else if (cmd == 'daemon') {
 	run_daemon();
 } else {
-	print('Usage: u60-cell-opt {status|optimize [--force]|unlock [reason]|set-config <json>|logs|daemon}\n');
+	print('Usage: u60-cell-opt {status|refresh-ui|lock-idx <n>|optimize [--force]|unlock [reason]|set-config <json>|logs|daemon}\n');
 	exit(1);
 }
