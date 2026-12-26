@@ -213,11 +213,16 @@ jobs:
           cp ../self/tools/u60-cell-opt/luci-app-u60-cellopt.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-cellopt.json
           cp ../self/tools/u60-cell-opt/luci-app-u60-cellopt-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-cellopt.json
           cp ../self/tools/u60-cell-opt/cellopt.js rootfs-overlay/www/luci-static/resources/view/u60/cellopt.js
+          mkdir -p rootfs-overlay/etc/uci-defaults
+          cp ../self/tools/u60-zram/luci-u60-zram.json rootfs-overlay/usr/share/rpcd/acl.d/luci-u60-zram.json
+          cp ../self/tools/u60-zram/patch-system-zram.uc rootfs-overlay/etc/uci-defaults/99-u60-zram-ui
           chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-usage-ctl rootfs-overlay/usr/sbin/u60-net-opt rootfs-overlay/usr/sbin/u60-self-test \
-                     rootfs-overlay/usr/sbin/u60-cell-opt rootfs-overlay/usr/libexec/rpcd/u60.cellopt
+                     rootfs-overlay/usr/sbin/u60-cell-opt rootfs-overlay/usr/libexec/rpcd/u60.cellopt \
+                     rootfs-overlay/etc/uci-defaults/99-u60-zram-ui
           chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-cellopt.json \
                      rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-cellopt.json \
-                     rootfs-overlay/www/luci-static/resources/view/u60/cellopt.js
+                     rootfs-overlay/www/luci-static/resources/view/u60/cellopt.js \
+                     rootfs-overlay/usr/share/rpcd/acl.d/luci-u60-zram.json
           cat > rootfs-overlay/etc/init.d/u60-cell-opt <<'CELLOPT'
           #!/bin/sh /etc/rc.common
           START=96
@@ -396,6 +401,8 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-cell-opt$' || { echo "missing K10u60-cell-opt in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/libexec/rpcd/u60.cellopt$' || { echo "missing u60.cellopt in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/cellopt.js$' || { echo "missing cellopt.js in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/share/rpcd/acl.d/luci-u60-zram.json$' || { echo "missing luci-u60-zram.json in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/etc/uci-defaults/99-u60-zram-ui$' || { echo "missing 99-u60-zram-ui in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/S95u60-net-opt$' || { echo "missing S95u60-net-opt in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/K10u60-net-opt$' || { echo "missing K10u60-net-opt in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/etc/rc.d/S94u60-weather$' || { echo "missing S94u60-weather in installer"; exit 1; }
