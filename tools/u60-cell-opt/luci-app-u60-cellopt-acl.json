@@ -1,0 +1,15 @@
+{
+	"luci-app-u60-cellopt": {
+		"description": "Grant access to U60 Pro automatic 5G optimal cell selection & auto-unlock",
+		"read": {
+			"ubus": {
+				"u60.cellopt": [ "status", "logs" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"u60.cellopt": [ "optimize", "unlock", "set_config" ]
+			}
+		}
+	}
+}
