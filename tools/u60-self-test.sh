@@ -174,9 +174,10 @@ else
 fi
 if strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-weather.state" && \
    strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-cell-opt.ui" && \
+   strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-usage.ui" && \
    strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-usb-headset.status" && \
    strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-stk-cat.sock"; then
-    ok "u60-screen-ui contains CellOpt + Weather + Dialer/DTMF + STK/SMS features"
+    ok "u60-screen-ui contains Usage + CellOpt + Weather + Dialer/DTMF + STK/SMS features"
 else
     fail "u60-screen-ui missing custom feature markers"
 fi
@@ -336,6 +337,11 @@ if [ -x /usr/sbin/u60-cell-opt ] && [ -f /www/luci-static/resources/view/u60/cel
     ok "RPCD u60.cellopt + u60-cell-opt + /tmp/u60-cell-opt.ui + LuCI view OK"
 else
     fail "RPCD u60.cellopt or u60-cell-opt.ui failed"
+fi
+if [ -x /usr/sbin/u60-usage-ctl ] && [ -s /tmp/u60-usage.ui ]; then
+    ok "Carrier billing/quota engine u60-usage-ctl + /tmp/u60-usage.ui OK"
+else
+    fail "u60-usage-ctl or /tmp/u60-usage.ui missing"
 fi
 if [ -x /usr/bin/tcpdump-full ] && [ -x /usr/bin/u60-ims-tap ] && [ -x /www/cgi-bin/u60-pcap-dl ] && \
    ubus call u60.pcap status 2>/dev/null | grep -q '"tmp_free_mb"'; then
