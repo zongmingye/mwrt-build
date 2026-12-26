@@ -72,6 +72,8 @@ apply_sysctl() {
     sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
     sysctl -w net.core.netdev_budget=600 >/dev/null 2>&1 || true
     sysctl -w net.core.netdev_budget_usecs=8000 >/dev/null 2>&1 || true
+    sysctl -w net.core.busy_poll=50 >/dev/null 2>&1 || true
+    sysctl -w net.core.busy_read=50 >/dev/null 2>&1 || true
 }
 
 apply_cpufreq() {

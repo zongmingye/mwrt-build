@@ -4,10 +4,12 @@
 Patches:
   A) u60-wifi-mgr:
      - Injects uapsd_advertisement_enabled=0, disassoc_low_ack=0,
-       ap_max_inactivity=300 in build_hapd_conf() after bss_transition=1.
-       (NOTE: Do NOT set beacon_int=50 globally — WCN7850 ath12k rejects
-       beacon_int=50 after DFS-CAC-COMPLETED on ch36 EHT160 with
-       "Failed to set beacon parameters".)
+       ap_max_inactivity=300 and tuned WMM/EDCA Best-Effort parameters
+       (tx_queue_data2_* / wmm_ac_be_*) in build_hapd_conf() after
+       bss_transition=1.
+     - Injects beacon_int=50 on 2.4G / 6G and conditionally on non-DFS 5G
+       (!is160 && (ch <= 48 || ch >= 149)) so ch36 EHT160 DFS stays safe
+       (WCN7850 ath12k rejects beacon_int=50 after DFS-CAC-COMPLETED).
      - Injects he_twt_responder=0 and he_bss_color=1 after ieee80211ax=1 in
        the 2.4G / 5G / 6G band blocks.
      - Does NOT write multicast_to_unicast=1 into hostapd conf (unsupported key).
@@ -17,10 +19,27 @@ Patches:
 """
 
 import os
+import re
 import sys
 
-MARKER_MGR = "/* u60-wifi-lowlat */"
+MARKER_MGR = "/* u60-wifi-lowlat-v2 */"
 MARKER_HAPD = "# u60-wifi-lowlat"
+OLD_MARKER_MGR = "/* u60-wifi-lowlat */"
+
+
+def _strip_old_mgr_patch(src: str) -> str:
+    """Upgrade an already v1-patched u60-wifi-mgr cleanly before applying v2."""
+    src = re.sub(
+        r"\t/\* u60-wifi-lowlat \*/\n\tpush\(lines,\n.*?\);\n",
+        "",
+        src,
+        flags=re.DOTALL,
+    )
+    src = src.replace(
+        "\n\t\t\t'he_twt_responder=0',\n\t\t\t'he_bss_color=1',",
+        "",
+    )
+    return src
 
 
 def patch_wifi_mgr(path: str) -> bool:
@@ -32,12 +51,12 @@ def patch_wifi_mgr(path: str) -> bool:
         src = f.read()
 
     if MARKER_MGR in src:
-        print(f"[patch-u60-wifi-lowlat] Already patched: {path}")
+        print(f"[patch-u60-wifi-lowlat] Already patched (v2): {path}")
         return False
 
-    updated = src
+    updated = _strip_old_mgr_patch(src) if OLD_MARKER_MGR in src else src
 
-    # 1) Common hostapd options after bss_transition=1
+    # 1) Common low-latency hostapd + WMM/EDCA BE options after bss_transition=1
     common_targets = [
         "\t\t`bss_transition=1`);\n",
         "\t\t'bss_transition=1');\n",
@@ -51,7 +70,15 @@ def patch_wifi_mgr(path: str) -> bool:
                 + "\tpush(lines,\n"
                 + "\t\t'uapsd_advertisement_enabled=0',\n"
                 + "\t\t'disassoc_low_ack=0',\n"
-                + "\t\t'ap_max_inactivity=300');\n"
+                + "\t\t'ap_max_inactivity=300',\n"
+                + "\t\t'tx_queue_data2_aifs=2',\n"
+                + "\t\t'tx_queue_data2_cwmin=7',\n"
+                + "\t\t'tx_queue_data2_cwmax=31',\n"
+                + "\t\t'tx_queue_data2_burst=0',\n"
+                + "\t\t'wmm_ac_be_aifs=2',\n"
+                + "\t\t'wmm_ac_be_cwmin=3',\n"
+                + "\t\t'wmm_ac_be_cwmax=5',\n"
+                + "\t\t'wmm_ac_be_txop_limit=0');\n"
             )
             updated = updated.replace(target, replacement, 1)
             common_matched = True
@@ -68,17 +95,43 @@ def patch_wifi_mgr(path: str) -> bool:
             f"Expected 3 occurrences of {ax_target!r} in {path}, found {ax_count}"
         )
 
-    ax_replacement = (
+    # First occurrence: 2g (non-DFS -> beacon_int=50)
+    # Second occurrence: 5g (dynamic non-DFS check injected below)
+    # Third occurrence: 6g (non-DFS -> beacon_int=50)
+    parts = updated.split(ax_target)
+    he_opts = (
         "'ieee80211ax=1',\n"
         "\t\t\t'he_twt_responder=0',\n"
         "\t\t\t'he_bss_color=1',"
     )
-    updated = updated.replace(ax_target, ax_replacement)
+    he_opts_bcn50 = (
+        "'ieee80211ax=1',\n"
+        "\t\t\t'beacon_int=50',\n"
+        "\t\t\t'he_twt_responder=0',\n"
+        "\t\t\t'he_bss_color=1',"
+    )
+    updated = (
+        parts[0] + he_opts_bcn50
+        + parts[1] + he_opts
+        + parts[2] + he_opts_bcn50
+        + parts[3]
+    )
+
+    # 3) Conditional beacon_int=50 for non-DFS 5GHz channels (e.g. ch36..48 / ch149..165, <=80MHz)
+    fiveg_anchor = "\t\tlet seg0 = compute_5g_seg0(ch, eff_ht, country);\n"
+    if fiveg_anchor not in updated:
+        raise RuntimeError(f"5G seg0 anchor not found in {path}")
+    fiveg_repl = (
+        fiveg_anchor
+        + "\t\tif (!is160 && (ch <= 48 || ch >= 149))\n"
+        + "\t\t\tpush(lines, 'beacon_int=50');\n"
+    )
+    updated = updated.replace(fiveg_anchor, fiveg_repl, 1)
 
     if updated != src:
         with open(path, "w", encoding="utf-8") as f:
             f.write(updated)
-        print(f"[patch-u60-wifi-lowlat] Patched: {path} (common + {ax_count} bands)")
+        print(f"[patch-u60-wifi-lowlat] Patched (v2): {path} (common + WMM + conditional 5G beacon_int=50 + 3 bands)")
         return True
     return False
 

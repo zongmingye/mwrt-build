@@ -282,16 +282,27 @@ else
     warn "wlan2 AP down or hostapd not running"
 fi
 W_M2U=$(cat /sys/class/net/wlan2/brport/multicast_to_unicast 2>/dev/null || echo 0)
-if [ -f /var/run/hostapd-u60/wlan2.conf ] && \
-   grep -q "^uapsd_advertisement_enabled=0$" /var/run/hostapd-u60/wlan2.conf && \
-   grep -q "^he_twt_responder=0$" /var/run/hostapd-u60/wlan2.conf && \
-   grep -q "^he_bss_color=1$" /var/run/hostapd-u60/wlan2.conf && \
-   grep -q "^disassoc_low_ack=0$" /var/run/hostapd-u60/wlan2.conf && \
-   grep -q "^ap_max_inactivity=300$" /var/run/hostapd-u60/wlan2.conf && \
+W_CONF=/var/run/hostapd-u60/wlan2.conf
+W_CH=$(awk -F= '/^channel=/{print $2; exit}' "$W_CONF" 2>/dev/null || echo 0)
+W_CW=$(awk -F= '/^he_oper_chwidth=/{print $2; exit}' "$W_CONF" 2>/dev/null || echo 0)
+W_BCN_OK=1
+if [ "${W_CW:-0}" != "2" ] && { [ "${W_CH:-0}" -le 48 ] || [ "${W_CH:-0}" -ge 149 ]; } 2>/dev/null; then
+    grep -q "^beacon_int=50$" "$W_CONF" 2>/dev/null || W_BCN_OK=0
+fi
+if [ -f "$W_CONF" ] && \
+   [ "$W_BCN_OK" = "1" ] && \
+   grep -q "^uapsd_advertisement_enabled=0$" "$W_CONF" && \
+   grep -q "^he_twt_responder=0$" "$W_CONF" && \
+   grep -q "^he_bss_color=1$" "$W_CONF" && \
+   grep -q "^disassoc_low_ack=0$" "$W_CONF" && \
+   grep -q "^ap_max_inactivity=300$" "$W_CONF" && \
+   grep -q "^wmm_ac_be_aifs=2$" "$W_CONF" && \
+   grep -q "^tx_queue_data2_aifs=2$" "$W_CONF" && \
    [ "$W_M2U" = "1" ]; then
-    ok "Wi-Fi 7 low-latency tuning active (U-APSD=0, TWT=0, bss_color=1, low_ack=0, inact=300, m2u=1)"
+    W_BCN=$(awk -F= '/^beacon_int=/{print $2; exit}' "$W_CONF" 2>/dev/null || echo 100)
+    ok "Wi-Fi 7 low-latency tuning active (ch=$W_CH, cw=$W_CW, bcn=$W_BCN, WMM/EDCA=tight, U-APSD=0, TWT=0, bss_color=1, m2u=1)"
 else
-    warn "Wi-Fi 7 low-latency tuning incomplete (m2u=${W_M2U:-0})"
+    warn "Wi-Fi 7 low-latency tuning incomplete (ch=${W_CH:-?}, cw=${W_CW:-?}, bcn_ok=$W_BCN_OK, m2u=${W_M2U:-0})"
 fi
 if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "bbr" ] && \
    [ "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')" = "10485760" ] && \
