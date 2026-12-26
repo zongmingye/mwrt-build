@@ -47,14 +47,16 @@ apply_rps_xps() {
              /sys/class/net/rmnet_data0/queues/rx-*/rps_flow_cnt; do
         [ -w "$f" ] && echo 1024 > "$f" 2>/dev/null || true
     done
-    # Reduce cellular WAN uplink txqueuelen (1000 -> 250) to curb weak-signal bufferbloat while keeping fq+BBR pacing
-    ip link set dev rmnet_data0 txqueuelen 250 2>/dev/null || true
+    # Reduce cellular WAN uplink txqueuelen (1000 -> 128) to curb bufferbloat while keeping fq+BBR pacing
+    ip link set dev rmnet_data0 txqueuelen 128 2>/dev/null || true
 }
 
 apply_sysctl() {
     sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || true
     sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_rmem="4096 131072 6291456" >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_wmem="4096 131072 16777216" >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_ecn=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.tcp_frto=2 >/dev/null 2>&1 || true
