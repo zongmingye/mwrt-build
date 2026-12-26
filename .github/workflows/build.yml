@@ -346,7 +346,7 @@ jobs:
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
           # Verify all custom features are present & zero Bluetooth/OpenClash/WireGuard bloat leaked
-          for sym in SUB_WEATHER SUB_STK SUB_DIALER ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+          for sym in SUB_CELLOPT SUB_WEATHER SUB_STK SUB_DIALER ACT_CELLOPT_RUN ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
           done
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
