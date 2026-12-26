@@ -19,7 +19,8 @@ proc_running() {
     local pat="$1"
     pidof "$pat" >/dev/null 2>&1 && return 0
     for p in /proc/[0-9]*/cmdline; do
-        tr '\0' ' ' < "$p" 2>/dev/null | grep -Fq "$pat" && return 0
+        [ -r "$p" ] || continue
+        { tr '\0' ' ' < "$p"; } 2>/dev/null | grep -Fq "$pat" && return 0
     done
     return 1
 }
@@ -42,10 +43,15 @@ if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_ZRAM=y$" && grep -q zram0
 else
     fail "ZRAM not active"
 fi
-if zcat /proc/config.gz 2>/dev/null | grep -Eq "^CONFIG_(BT|WIREGUARD)="; then
-    fail "Unexpected CONFIG_BT or CONFIG_WIREGUARD in kernel"
+if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_BT="; then
+    fail "Unexpected CONFIG_BT in kernel"
 else
-    ok "Zero CONFIG_BT / CONFIG_WIREGUARD bloat in kernel"
+    ok "Zero CONFIG_BT bloat in kernel"
+fi
+if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_WIREGUARD="; then
+    warn "Legacy CONFIG_WIREGUARD=y in running kernel (will be removed on next full firmware flash)"
+else
+    ok "Zero CONFIG_WIREGUARD bloat in kernel"
 fi
 if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_MAGIC_SYSRQ=y$" && [ "$(cat /proc/sys/kernel/sysrq 2>/dev/null)" != "0" ]; then
     ok "Magic SysRq enabled for PID-ns safe poweroff"
@@ -186,10 +192,11 @@ fi
 section "6/10" "5G Baseband, QMI, Carrier & WAN Connectivity"
 # ------------------------------------------------------------------
 if echo "$U60_ST" | grep -q '"sim_state": "ready"' && echo "$U60_ST" | grep -q '"registered": true'; then
-    RAT=$(echo "$U60_ST" | sed -n 's/.*"rat": "\([^"]*\)".*/\1/p' | head -n 1)
-    BAND=$(echo "$U60_ST" | sed -n 's/.*"band": "\([^"]*\)".*/\1/p' | head -n 1)
-    RSRP=$(echo "$U60_ST" | sed -n 's/.*"rsrp": \([^,}]*\).*/\1/p' | head -n 1)
-    ok "Cellular registered: ${RAT:-?} (${BAND:-?}, RSRP ${RSRP:-?} dBm)"
+    RAT=$(jsonfilter -s "$U60_ST" -e '@.rat' 2>/dev/null || echo "?")
+    BAND=$(jsonfilter -s "$U60_ST" -e '@.band' 2>/dev/null || echo "?")
+    BW=$(jsonfilter -s "$U60_ST" -e '@.bandwidth_mhz' 2>/dev/null || echo "?")
+    RSRP=$(jsonfilter -s "$U60_ST" -e '@.rsrp' 2>/dev/null || echo "?")
+    ok "Cellular registered: ${RAT} (${BAND}, ${BW} MHz, RSRP ${RSRP} dBm)"
 else
     fail "SIM not ready or cellular not registered"
 fi
