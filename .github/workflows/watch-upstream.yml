@@ -3,22 +3,69 @@ on:
   schedule:
     - cron: "17 */3 * * *"
   workflow_dispatch:
+    inputs:
+      force_audit:
+        description: "Run upstream regression audit even if HEAD matches .last-built-upstream"
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
   actions: write
+  issues: write
 jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Compare upstream HEAD with last built commit
+      - name: Compare upstream HEAD with last built commit and audit regressions
         env:
           GH_TOKEN: ${{ github.token }}
+          UPSTREAM: https://github.com/Jack-bin183/Mwrt-Mu5250.git
+          FORCE_AUDIT: ${{ github.event.inputs.force_audit || 'false' }}
         run: |
-          NEW=$(git ls-remote https://github.com/Jack-bin183/Mwrt-Mu5250.git HEAD | cut -f1)
+          set -euo pipefail
+          NEW=$(git ls-remote "$UPSTREAM" HEAD | cut -f1)
           OLD=$(cat .last-built-upstream 2>/dev/null || echo none)
-          echo "upstream=$NEW last-built=$OLD"
+          echo "upstream=$NEW last-built=$OLD force_audit=$FORCE_AUDIT"
           [ -n "$NEW" ] || { echo "ls-remote failed"; exit 1; }
+
+          if [ "$NEW" = "$OLD" ] && [ "$FORCE_AUDIT" != "true" ]; then
+            echo "No new upstream commits since last successful build."
+            exit 0
+          fi
+
+          git clone --depth 30 "$UPSTREAM" upstream-src
+          if [ "$OLD" != "none" ] && [ "$OLD" != "$NEW" ]; then
+            git -C upstream-src fetch --depth 30 origin "$OLD" 2>/dev/null || true
+          fi
+
+          AUDIT_RC=0
+          python3 tools/audit-upstream.py \
+            --stage pre-patch \
+            --repo upstream-src \
+            --self-dir . \
+            --old-sha "$OLD" \
+            --new-sha "$NEW" \
+            --report-file audit-report.md || AUDIT_RC=$?
+
+          if [ -f audit-report.md ]; then
+            cat audit-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$AUDIT_RC" -ne 0 ]; then
+            SHORT="${NEW:0:7}"
+            TITLE="[Upstream Audit Failed] ${SHORT}"
+            EXISTING=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number -q '.[0].number // empty')
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --body-file audit-report.md
+            else
+              gh issue create --title "$TITLE" --body-file audit-report.md
+            fi
+            echo "Upstream audit failed; build.yml was NOT triggered."
+            exit 1
+          fi
+
           if [ "$NEW" != "$OLD" ]; then
             RUNNING=$(gh run list --workflow build.yml --status in_progress --json databaseId -q length)
             QUEUED=$(gh run list --workflow build.yml --status queued --json databaseId -q length)
@@ -27,4 +74,6 @@ jobs:
             else
               echo "build already in progress"
             fi
+          else
+            echo "On-demand audit passed (no new upstream commit to build)."
           fi

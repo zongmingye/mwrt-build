@@ -53,6 +53,17 @@ jobs:
           fi
           git rev-parse HEAD | tee ../UPSTREAM_SHA
           git log -3 --format='%h %ad %s' --date=short | tee -a "$GITHUB_STEP_SUMMARY"
+          cd ..
+          AUDIT_PRE_RC=0
+          python3 self/tools/audit-upstream.py \
+            --stage pre-patch \
+            --repo src \
+            --self-dir self \
+            --old-sha "$LAST" \
+            --new-sha "$(cat UPSTREAM_SHA)" \
+            --report-file audit-pre.md || AUDIT_PRE_RC=$?
+          [ -f audit-pre.md ] && cat audit-pre.md >> "$GITHUB_STEP_SUMMARY"
+          [ "$AUDIT_PRE_RC" -eq 0 ] || { echo "Pre-patch upstream audit FAILED; aborting build."; exit 1; }
       - name: Cache build downloads (dl/)
         uses: actions/cache@v4
         with:
@@ -360,6 +371,14 @@ jobs:
           if grep -q 'printf "o" > /proc/sysrq-trigger' rootfs-overlay/sbin/poweroff; then echo "unexpected racy sysrq 'o' in rootfs-overlay/sbin/poweroff"; exit 1; fi
           grep -q "^CONFIG_SND_USB_AUDIO=y$" kernel-7.3.9/kernel-7.3.9-u60pro.config || { echo "missing CONFIG_SND_USB_AUDIO=y"; exit 1; }
           if grep -Eq "^CONFIG_(BT|WIREGUARD)=" kernel-7.3.9/kernel-7.3.9-u60pro.config; then echo "unexpected CONFIG_BT/WIREGUARD in kernel config"; exit 1; fi
+          AUDIT_POST_RC=0
+          python3 ../self/tools/audit-upstream.py \
+            --stage post-patch \
+            --repo . \
+            --self-dir ../self \
+            --report-file ../audit-post.md || AUDIT_POST_RC=$?
+          [ -f ../audit-post.md ] && cat ../audit-post.md >> "$GITHUB_STEP_SUMMARY"
+          [ "$AUDIT_POST_RC" -eq 0 ] || { echo "Post-patch upstream audit FAILED; aborting build."; exit 1; }
       - name: Build (README step 3)
         run: |
           cd src
