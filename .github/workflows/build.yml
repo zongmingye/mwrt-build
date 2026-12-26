@@ -205,6 +205,7 @@ jobs:
                      rootfs-overlay/www/luci-static/resources/view/u60/pcap.js
 
           cp ../self/tools/u60-weather-ctl rootfs-overlay/usr/sbin/u60-weather-ctl
+          cp ../self/tools/u60-usage/u60-usage-ctl rootfs-overlay/usr/sbin/u60-usage-ctl
           cp ../self/tools/u60-net-opt rootfs-overlay/usr/sbin/u60-net-opt
           cp ../self/tools/u60-self-test.sh rootfs-overlay/usr/sbin/u60-self-test
           cp ../self/tools/u60-cell-opt/u60-cell-opt rootfs-overlay/usr/sbin/u60-cell-opt
@@ -212,7 +213,7 @@ jobs:
           cp ../self/tools/u60-cell-opt/luci-app-u60-cellopt.json rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-cellopt.json
           cp ../self/tools/u60-cell-opt/luci-app-u60-cellopt-acl.json rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-cellopt.json
           cp ../self/tools/u60-cell-opt/cellopt.js rootfs-overlay/www/luci-static/resources/view/u60/cellopt.js
-          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-net-opt rootfs-overlay/usr/sbin/u60-self-test \
+          chmod 0755 rootfs-overlay/usr/sbin/u60-weather-ctl rootfs-overlay/usr/sbin/u60-usage-ctl rootfs-overlay/usr/sbin/u60-net-opt rootfs-overlay/usr/sbin/u60-self-test \
                      rootfs-overlay/usr/sbin/u60-cell-opt rootfs-overlay/usr/libexec/rpcd/u60.cellopt
           chmod 0644 rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-cellopt.json \
                      rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-cellopt.json \
@@ -244,7 +245,7 @@ jobs:
           START=95
           STOP=10
           start() {
-              (sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true; sleep 15; /usr/sbin/u60-net-opt) >/dev/null 2>&1 &
+              (sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true; /usr/sbin/u60-usage-ctl refresh-ui >/dev/null 2>&1 || true; sleep 15; /usr/sbin/u60-net-opt) >/dev/null 2>&1 &
           }
           NETOPT
           chmod 0755 rootfs-overlay/etc/init.d/u60-net-opt
@@ -346,7 +347,7 @@ jobs:
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
           # Verify all custom features are present & zero Bluetooth/OpenClash/WireGuard bloat leaked
-          for sym in SUB_CELLOPT SUB_WEATHER SUB_STK SUB_DIALER ACT_CELLOPT_RUN ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
+          for sym in SUB_USAGE SUB_CELLOPT SUB_WEATHER SUB_STK SUB_DIALER ACT_USAGE_QUERY ACT_CELLOPT_RUN ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
           done
           grep -q "STK_CMD_PROVIDE_LOCAL_INFO" ../self/tools/u60-stk-cat.c || { echo "missing cmd=0x26 fix in u60-stk-cat.c"; exit 1; }
@@ -385,6 +386,7 @@ jobs:
           echo "$LIST" | grep -q '^rootfs/www/cgi-bin/u60-pcap-dl$' || { echo "missing u60-pcap-dl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/www/luci-static/resources/view/u60/pcap.js$' || { echo "missing pcap.js in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-weather-ctl$' || { echo "missing u60-weather-ctl in installer"; exit 1; }
+          echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-usage-ctl$' || { echo "missing u60-usage-ctl in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-net-opt$' || { echo "missing u60-net-opt in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-self-test$' || { echo "missing u60-self-test in installer"; exit 1; }
           echo "$LIST" | grep -q '^rootfs/usr/sbin/u60-cell-opt$' || { echo "missing u60-cell-opt in installer"; exit 1; }
