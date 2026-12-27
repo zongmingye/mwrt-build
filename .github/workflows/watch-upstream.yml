@@ -1,11 +1,17 @@
 name: watch-upstream
 on:
   schedule:
-    - cron: "17 */3 * * *"
+    # Weekly check: every Sunday 19:17 UTC (Monday 03:17 CST) to stay well within GitHub free Actions minutes
+    - cron: "17 19 * * 0"
   workflow_dispatch:
     inputs:
       force_audit:
         description: "Run upstream regression audit even if HEAD matches .last-built-upstream"
+        type: boolean
+        required: false
+        default: false
+      force_build:
+        description: "Trigger build.yml even if HEAD matches .last-built-upstream (after audit passes)"
         type: boolean
         required: false
         default: false
@@ -23,14 +29,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM: https://github.com/Jack-bin183/Mwrt-Mu5250.git
           FORCE_AUDIT: ${{ github.event.inputs.force_audit || 'false' }}
+          FORCE_BUILD: ${{ github.event.inputs.force_build || 'false' }}
         run: |
           set -euo pipefail
           NEW=$(git ls-remote "$UPSTREAM" HEAD | cut -f1)
           OLD=$(cat .last-built-upstream 2>/dev/null || echo none)
-          echo "upstream=$NEW last-built=$OLD force_audit=$FORCE_AUDIT"
+          echo "upstream=$NEW last-built=$OLD force_audit=$FORCE_AUDIT force_build=$FORCE_BUILD"
           [ -n "$NEW" ] || { echo "ls-remote failed"; exit 1; }
 
-          if [ "$NEW" = "$OLD" ] && [ "$FORCE_AUDIT" != "true" ]; then
+          if [ "$NEW" = "$OLD" ] && [ "$FORCE_AUDIT" != "true" ] && [ "$FORCE_BUILD" != "true" ]; then
             echo "No new upstream commits since last successful build."
             exit 0
           fi
@@ -66,7 +73,7 @@ jobs:
             exit 1
           fi
 
-          if [ "$NEW" != "$OLD" ]; then
+          if [ "$NEW" != "$OLD" ] || [ "$FORCE_BUILD" = "true" ]; then
             RUNNING=$(gh run list --workflow build.yml --status in_progress --json databaseId -q length)
             QUEUED=$(gh run list --workflow build.yml --status queued --json databaseId -q length)
             if [ "$RUNNING" = "0" ] && [ "$QUEUED" = "0" ]; then

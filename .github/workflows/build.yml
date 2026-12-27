@@ -6,6 +6,10 @@ on:
         description: "Upstream commit/branch to build (default: upstream main HEAD)"
         required: false
         default: ""
+      cache_bust:
+        description: "Optional string to force a clean OpenWrt base/toolchain rebuild"
+        required: false
+        default: ""
 permissions:
   contents: write
 concurrency: build-mwrt
@@ -30,7 +34,7 @@ jobs:
       - name: Install build host packages (exactly per README)
         run: |
           sudo apt update
-          sudo apt install -y build-essential clang lld llvm flex bison gawk gettext \
+          sudo apt install -y build-essential ccache clang lld llvm flex bison gawk gettext \
             git curl wget rsync unzip xz-utils file python3 python3-distutils-extra \
             python3-setuptools libncurses-dev libssl-dev zlib1g-dev swig golang-go
       - name: Check upstream for updates and clone the latest commit
@@ -64,12 +68,15 @@ jobs:
             --report-file audit-pre.md || AUDIT_PRE_RC=$?
           [ -f audit-pre.md ] && cat audit-pre.md >> "$GITHUB_STEP_SUMMARY"
           [ "$AUDIT_PRE_RC" -eq 0 ] || { echo "Pre-patch upstream audit FAILED; aborting build."; exit 1; }
-      - name: Cache build downloads (dl/)
+      - name: "Cache 1/3: build downloads (dl/)"
         uses: actions/cache@v4
         with:
-          path: src/build/cache/dl
-          key: mwrt-dl-${{ hashFiles('src/configs/u60-b31-stage5.config', 'src/scripts/build-from-source.sh') }}
+          path: |
+            src/build/cache/dl
+            src/build/work/openwrt/dl
+          key: mwrt-dl-v2-${{ hashFiles('src/configs/u60-b31-stage5.config', 'src/scripts/build-from-source.sh') }}
           restore-keys: |
+            mwrt-dl-v2-
             mwrt-dl-
       - name: "Verify 1/4: decrypt device firmware, check SHA256, install into source tree"
         env:
@@ -114,6 +121,23 @@ jobs:
           python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
           python3 ../self/tools/patch-u60-touch-cpu.py .
+          python3 - <<'PYCCACHE'
+          from pathlib import Path
+          p = Path('kernel-7.3.9/build_kernel_7_3_9.sh')
+          s = p.read_text('utf-8')
+          old = 'make -C "$LINUX_SRC" ARCH=arm64 LLVM=1 -j"$JOBS" Image qcom/sdx75-zte-mu5250.dtb'
+          new = (
+              'CC_ARGS=()\n'
+              'if command -v ccache >/dev/null 2>&1; then\n'
+              '    CC_ARGS=(CC="ccache clang")\n'
+              'fi\n'
+              'make -C "$LINUX_SRC" ARCH=arm64 LLVM=1 "${CC_ARGS[@]}" -j"$JOBS" Image qcom/sdx75-zte-mu5250.dtb'
+          )
+          if 'ccache clang' not in s:
+              assert old in s, 'kernel make anchor not found in build_kernel_7_3_9.sh'
+              p.write_text(s.replace(old, new, 1), 'utf-8')
+              print('Patched ccache support into', p)
+          PYCCACHE
           python3 - <<'PYPOFF'
           from pathlib import Path
           for p in [Path('rootfs-overlay/etc/init.d/u60-screen'), Path('scripts/rootfs-overlay/etc/init.d/u60-screen')]:
@@ -379,10 +403,43 @@ jobs:
             --report-file ../audit-post.md || AUDIT_POST_RC=$?
           [ -f ../audit-post.md ] && cat ../audit-post.md >> "$GITHUB_STEP_SUMMARY"
           [ "$AUDIT_POST_RC" -eq 0 ] || { echo "Post-patch upstream audit FAILED; aborting build."; exit 1; }
+      - name: "Cache 2/3: OpenWrt 25.12.7 base rootfs, toolchain & FreeType"
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/build/openwrt-25.12.7-stage5-raw-rootfs.tar.gz
+            src/bin/procd
+            src/bin/dropbearconvert
+            src/build/work/openwrt/staging_dir
+            src/build/work/freetype-musl
+          key: mwrt-owrt-base-v1-${{ hashFiles('src/configs/u60-b31-stage5.config', 'src/patches/900-u60-subreaper-init.patch') }}-${{ github.event.inputs.cache_bust || 'std' }}
+      - name: "Cache 3/3: Linux 7.3.9 kernel ccache"
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: mwrt-kccache-v1-${{ hashFiles('src/kernel-7.3.9/kernel-7.3.9-u60pro.config') }}-${{ github.run_id }}
+          restore-keys: |
+            mwrt-kccache-v1-${{ hashFiles('src/kernel-7.3.9/kernel-7.3.9-u60pro.config') }}-
+            mwrt-kccache-v1-
       - name: Build (README step 3)
+        env:
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPRESS: "1"
         run: |
           cd src
-          ./scripts/build-from-source.sh
+          ccache -z >/dev/null 2>&1 || true
+          TC_GCC=$(ls -1 build/work/openwrt/staging_dir/toolchain-aarch64_generic_gcc-*_musl/bin/aarch64-openwrt-linux-musl-gcc 2>/dev/null | head -n 1 || true)
+          if [ -s build/openwrt-25.12.7-stage5-raw-rootfs.tar.gz ] && \
+             [ -x bin/procd ] && grep -qa 'PROCD_SUBREAPER' bin/procd && \
+             [ -s build/work/freetype-musl/lib/libfreetype.a ] && \
+             [ -n "$TC_GCC" ] && [ -x "$TC_GCC" ]; then
+            echo "==> OpenWrt base/toolchain cache HIT -> running fast --bins-only build!"
+            ./scripts/build-from-source.sh --bins-only
+          else
+            echo "==> OpenWrt base/toolchain cache MISS -> running full build (will save cache)!"
+            ./scripts/build-from-source.sh
+          fi
+          ccache -s || true
       - name: "Verify 3/4: artifact checksums, installer & built-in tools validation"
         run: |
           cd src/release
