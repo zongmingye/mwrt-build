@@ -239,6 +239,21 @@ def patch_wifi_js(root: Path) -> None:
         print(f"[patch-u60-wifi-idle] Already patched: {p}")
 
 
+def patch_perf_tune(root: Path) -> None:
+    p = resolve(root, "rootfs-overlay/usr/libexec/u60-perf-tune.sh", "usr/libexec/u60-perf-tune.sh")
+    if not p.is_file():
+        return
+    s = p.read_text("utf-8")
+    hook = '\t[ -x /usr/sbin/u60-net-opt ] && /usr/sbin/u60-net-opt >/dev/null 2>&1 || :\n'
+    if hook in s:
+        print(f"[patch-u60-wifi-idle] Already patched: {p}")
+        return
+    anchor = '\tsysctl -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 2>/dev/null || :\n'
+    assert anchor in s, f"tune_runtime tail anchor not found in {p}"
+    p.write_text(s.replace(anchor, anchor + hook, 1), "utf-8")
+    print(f"[patch-u60-wifi-idle] Patched {p} (preserve u60-net-opt after tune_runtime)")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <target-root>", file=sys.stderr)
@@ -246,6 +261,7 @@ def main() -> int:
     root = Path(sys.argv[1])
     patch_wifi_mgr(root)
     patch_wifi_js(root)
+    patch_perf_tune(root)
     return 0
 
 
