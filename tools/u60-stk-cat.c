@@ -38,18 +38,18 @@
 #define QMI_CAT_SET_CONFIGURATION    0x002B
 
 /* Event report mask bits (QMI_CAT_SET_EVENT_REPORT TLV 0x10) */
-#define CAT_EVT_DISPLAY_TEXT      (1u << 0)
-#define CAT_EVT_GET_INKEY         (1u << 1)
-#define CAT_EVT_GET_INPUT         (1u << 2)
-#define CAT_EVT_SETUP_MENU        (1u << 3)
-#define CAT_EVT_SELECT_ITEM       (1u << 4)
-#define CAT_EVT_SEND_SMS          (1u << 5)
-#define CAT_EVT_END_PROACTIVE     (1u << 10)
-#define CAT_EVT_PLAY_TONE         (1u << 11)
-#define CAT_EVT_OPEN_CHANNEL      (1u << 17)
-#define CAT_EVT_CLOSE_CHANNEL     (1u << 18)
-#define CAT_EVT_SEND_DATA         (1u << 19)
-#define CAT_EVT_RECEIVE_DATA      (1u << 20)
+#define CAT_EVT_DISPLAY_TEXT       (1u << 0)
+#define CAT_EVT_GET_INKEY          (1u << 1)
+#define CAT_EVT_GET_INPUT          (1u << 2)
+#define CAT_EVT_SETUP_MENU         (1u << 3)
+#define CAT_EVT_SELECT_ITEM        (1u << 4)
+#define CAT_EVT_SEND_SMS           (1u << 5)
+#define CAT_EVT_END_PROACTIVE      (1u << 10)
+#define CAT_EVT_PLAY_TONE          (1u << 11)
+#define CAT_EVT_PROVIDE_LOCAL_LANG (1u << 17) /* 0x00020000 */
+#define CAT_EVT_BIP_EVENTS         (1u << 18) /* 0x00040000 */
+#define CAT_EVT_BROWSER_TERM       (1u << 19) /* 0x00080000 */
+#define CAT_EVT_PROVIDE_LOCAL_TIME (1u << 20) /* 0x00100000 */
 
 #define STK_SOCK_PATH "/tmp/u60-stk-cat.sock"
 #define STK_MENU_JSON "/tmp/u60-stk-menu.json"
@@ -75,6 +75,7 @@
 static volatile sig_atomic_t g_stop = 0;
 static bool g_verbose = false;
 static bool g_interactive = false;
+static uint32_t g_mask_override = 0;
 
 static void stk_log(const char *fmt, ...) {
     char msg[1024];
@@ -758,11 +759,13 @@ static int qmi_cat_connect_and_register(qmi_cat_t *cat, uint32_t *active_mask_ou
             stk_log("[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat->addr.sq_node, cat->addr.sq_port);
             qmi_cat_dump_diag(cat);
         }
-        /* Only claim UI / menu / session-end / tone events we actually handle; never hijack
-         * SEND_SMS (1<<5) or BIP (1<<17..20) away from the Qualcomm modem. */
-        uint32_t mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-                        CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
-                        CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE;
+        /* Claim UI / menu / session-end / tone plus PROVIDE_LOCAL_INFO (bits 17 & 20, TLV 0x4E)
+         * so the Super SIM receives valid 3GPP BCD timestamps instead of FFFFFF200000. */
+        uint32_t mask = g_mask_override ? g_mask_override :
+                        (CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
+                         CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
+                         CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE |
+                         CAT_EVT_PROVIDE_LOCAL_LANG | CAT_EVT_PROVIDE_LOCAL_TIME);
         if (qmi_cat_register_events(cat, mask, 0x03) == 0) {
             if (active_mask_out) *active_mask_out = mask;
             return 0;
@@ -805,6 +808,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) g_verbose = true;
         else if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) { g_interactive = true; g_verbose = true; }
         else if (!strcmp(argv[i], "--menu") && i + 1 < argc) { auto_menu_id = atoi(argv[++i]); g_verbose = true; }
+        else if (!strcmp(argv[i], "--mask") && i + 1 < argc) { g_mask_override = (uint32_t)strtoul(argv[++i], NULL, 0); g_verbose = true; }
         else if (!strcmp(argv[i], "--test-pin")) { test_mode = 4; g_verbose = true; }
         else if (!strcmp(argv[i], "--test-mode") && i + 1 < argc) { test_mode = atoi(argv[++i]); g_verbose = true; }
     }
