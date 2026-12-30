@@ -759,19 +759,21 @@ static int qmi_cat_connect_and_register(qmi_cat_t *cat, uint32_t *active_mask_ou
             stk_log("[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat->addr.sq_node, cat->addr.sq_port);
             qmi_cat_dump_diag(cat);
         }
-        /* Claim UI / menu / session-end / tone plus PROVIDE_LOCAL_INFO (bits 17 & 20, TLV 0x4E)
-         * so the Super SIM receives valid 3GPP BCD timestamps instead of FFFFFF200000. */
+        /* Claim full Dec-25 proven mask (0x001e0c3f): UI/menu/session-end/tone + SEND_SMS (1<<5)
+         * + bits 17..20. Without 0x001e0020, Qualcomm GSTK withholds TLV 0x4E (cmd=0x26
+         * PROVIDE_LOCAL_INFO Date/Time), stalling each OTA round-trip for ~2 minutes. */
         uint32_t mask = g_mask_override ? g_mask_override :
                         (CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-                         CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
+                         CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM | CAT_EVT_SEND_SMS |
                          CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE |
-                         CAT_EVT_PROVIDE_LOCAL_LANG | CAT_EVT_PROVIDE_LOCAL_TIME);
+                         CAT_EVT_PROVIDE_LOCAL_LANG | CAT_EVT_BIP_EVENTS |
+                         CAT_EVT_BROWSER_TERM | CAT_EVT_PROVIDE_LOCAL_TIME);
         if (qmi_cat_register_events(cat, mask, 0x03) == 0) {
             if (active_mask_out) *active_mask_out = mask;
             return 0;
         }
         mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-               CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
+               CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM | CAT_EVT_SEND_SMS |
                CAT_EVT_END_PROACTIVE;
         if (qmi_cat_register_events(cat, mask, 0x03) == 0 ||
             qmi_cat_register_events(cat, mask, 0) == 0) {
