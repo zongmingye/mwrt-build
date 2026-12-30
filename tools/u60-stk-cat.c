@@ -830,6 +830,7 @@ int main(int argc, char **argv) {
     /* Wake sleeping u60-screen-ui so it connects to our fresh socket immediately */
     (void)system("kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true");
     int cli_fd = -1;
+    uint8_t menu_slot = 1;
     stk_prompt_t cur = {0};
 
     if (test_mode >= 1 && test_mode <= 4) {
@@ -890,7 +891,7 @@ int main(int argc, char **argv) {
         if (rc <= 0) continue;
 
         /* 1. Incoming QMI_CAT Indication (queued or fresh) */
-        if (have_queued || (pfds[0].revents & POLLIN)) {
+        if (have_queued || (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
             uint8_t rx[4096];
             ssize_t n = 0;
             if (have_queued) {
@@ -978,6 +979,10 @@ int main(int argc, char **argv) {
                             }
                             if (next.cmd_type == STK_CMD_SETUP_MENU) {
                                 save_setup_menu_json(&next);
+                                menu_slot = next.slot;
+                                /* Acknowledge SETUP_MENU immediately so Qualcomm GSTK / the SIM
+                                 * applet never times out waiting for Terminal Response and loops. */
+                                (void)qmi_cat_send_tr(&cat, &next, STK_RES_OK, NULL, 0);
                                 if (auto_menu_id > 0) {
                                     int id = auto_menu_id;
                                     auto_menu_id = 0;
@@ -1084,9 +1089,9 @@ int main(int argc, char **argv) {
                                 (void)qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
                             memset(&cur, 0, sizeof(cur));
                         }
-                        int mrc = qmi_cat_select_menu(&cat, 1, (uint8_t)mid);
+                        int mrc = qmi_cat_select_menu(&cat, menu_slot, (uint8_t)mid);
                         if (mrc == -1 && qmi_cat_reconnect(&cat, &active_mask) == 0)
-                            (void)qmi_cat_select_menu(&cat, 1, (uint8_t)mid);
+                            (void)qmi_cat_select_menu(&cat, menu_slot, (uint8_t)mid);
                     }
                 } else if (cur.active) {
                     if (!strncmp(line, "OK", 2)) {
