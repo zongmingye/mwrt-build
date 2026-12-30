@@ -167,6 +167,28 @@ console.log("[ OK ] speedtest/index.htm niceScale unit tests passed");
             fail(f"speedtest niceScale unit tests failed:\n{r.stderr}\n{r.stdout}")
         print(r.stdout.strip())
 
+    # 3) Optional overlay view checks (wifi.js & neighbors.js when run against CI src/ tree)
+    wifi_js = os.path.join(src_root, "rootfs-overlay/www/luci-static/resources/view/u60/wifi.js")
+    if os.path.isfile(wifi_js):
+        w_txt = open(wifi_js, "r", encoding="utf-8").read()
+        for token in ("u60-wifi-idle-ui-fix", "idlePendUntil", "wakePendUntil", "max-width:100%"):
+            if token not in w_txt:
+                fail(f"wifi.js missing required token: {token}")
+        r = subprocess.run([node, "--check", wifi_js], capture_output=True, text=True)
+        if r.returncode != 0:
+            fail(f"node --check failed for {wifi_js}:\n{r.stderr}")
+        ok("wifi.js idle-sleep UI sync & syntax checks passed")
+
+    nbr_js = os.path.join(src_root, "rootfs-overlay/www/luci-static/resources/view/u60/neighbors.js")
+    if os.path.isfile(nbr_js):
+        n_txt = open(nbr_js, "r", encoding="utf-8").read()
+        if "!document.hidden" not in n_txt:
+            fail("neighbors.js missing !document.hidden guard")
+        r = subprocess.run([node, "--check", nbr_js], capture_output=True, text=True)
+        if r.returncode != 0:
+            fail(f"node --check failed for {nbr_js}:\n{r.stderr}")
+        ok("neighbors.js visibility guard & syntax checks passed")
+
     return 0
 
 

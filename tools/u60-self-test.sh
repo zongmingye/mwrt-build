@@ -306,6 +306,15 @@ if ip link show dev wlan2 2>/dev/null | grep -q "UP" && pidof hostapd >/dev/null
 else
     warn "wlan2 AP down or hostapd not running"
 fi
+if grep -q "u60-wifi-idle-wake-fix" /usr/sbin/u60-wifi-mgr 2>/dev/null && \
+   grep -q "/usr/sbin/u60-net-opt" /usr/sbin/u60-wifi-mgr 2>/dev/null && \
+   grep -q "u60-wifi-idle-ui-fix" /www/luci-static/resources/view/u60/wifi.js 2>/dev/null && \
+   grep -q "idlePendUntil" /www/luci-static/resources/view/u60/wifi.js 2>/dev/null && \
+   [ ! -f /tmp/u60-wifi-idle-sleep ]; then
+    ok "Wi-Fi idle-sleep wake safety (u60-wifi-mgr + wifi.js + PCIe awake) OK"
+else
+    warn "Wi-Fi idle-sleep wake guard incomplete or device currently idle-sleeping"
+fi
 W_M2U=$(cat /sys/class/net/wlan2/brport/multicast_to_unicast 2>/dev/null || echo 0)
 W_CONF=/var/run/hostapd-u60/wlan2.conf
 W_CH=$(awk -F= '/^channel=/{print $2; exit}' "$W_CONF" 2>/dev/null || echo 0)

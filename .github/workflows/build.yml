@@ -225,6 +225,7 @@ jobs:
           cp ../self/tools/u60-net-opt rootfs-overlay/usr/sbin/u60-net-opt
           cp ../self/tools/u60-self-test.sh rootfs-overlay/usr/sbin/u60-self-test
           python3 ../self/tools/patch-u60-wifi-lowlat.py rootfs-overlay/usr/sbin/u60-wifi-mgr rootfs-overlay/usr/libexec/u60-wifi-hapd.sh
+          python3 ../self/tools/patch-u60-wifi-idle.py .
           python3 ../self/tools/patch-speedtest-ui.py rootfs-overlay/usr/lib/lua/luci/view/speedtest/index.htm
           cp ../self/tools/u60-cell-opt/u60-cell-opt rootfs-overlay/usr/sbin/u60-cell-opt
           cp ../self/tools/u60-cell-opt/u60.cellopt rootfs-overlay/usr/libexec/rpcd/u60.cellopt
@@ -380,6 +381,9 @@ jobs:
           grep -q "MENU_SEL" ../self/tools/u60-stk-cat.c || { echo "missing MENU_SEL IPC in u60-stk-cat.c"; exit 1; }
           grep -q "u60-wifi-lowlat-v2" rootfs-overlay/usr/sbin/u60-wifi-mgr || { echo "missing u60-wifi-lowlat-v2 in u60-wifi-mgr"; exit 1; }
           grep -q "u60-wifi-lowlat" rootfs-overlay/usr/libexec/u60-wifi-hapd.sh || { echo "missing u60-wifi-lowlat in u60-wifi-hapd.sh"; exit 1; }
+          grep -q "u60-wifi-idle-wake-fix" rootfs-overlay/usr/sbin/u60-wifi-mgr || { echo "missing u60-wifi-idle-wake-fix in u60-wifi-mgr"; exit 1; }
+          grep -q "u60-wifi-idle-ui-fix" rootfs-overlay/www/luci-static/resources/view/u60/wifi.js || { echo "missing u60-wifi-idle-ui-fix in wifi.js"; exit 1; }
+          grep -q "SW_CLEAR_FLUSH_MODE" kernel-7.3.9/patches/linux-7.3.9-u60pro-core.patch || { echo "missing SW_CLEAR_FLUSH_MODE in core patch"; exit 1; }
           python3 ../self/tools/ci-ui-verify.py .
           grep -q "u60_syscore_shutdown" kernel-7.3.9/qcom_gunyah_failsafe.c || { echo "missing u60_syscore_shutdown in qcom_gunyah_failsafe.c"; exit 1; }
           grep -q "u60-touch-probe-retry" kernel-7.3.9/sitronix_mu5250_ts.c || { echo "missing u60-touch-probe-retry in sitronix_mu5250_ts.c"; exit 1; }

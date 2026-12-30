@@ -42,6 +42,7 @@ WATCHLIST = {
     "wifi-lowlat": [
         "rootfs-overlay/usr/sbin/u60-wifi-mgr",
         "rootfs-overlay/usr/libexec/u60-wifi-hapd.sh",
+        "rootfs-overlay/www/luci-static/resources/view/u60/wifi.js",
     ],
     "audio-voice": [
         "src/u60-voiced.c",
@@ -86,6 +87,7 @@ COPY_FILES = [
     "rootfs-overlay/www/luci-static/resources/view/u60/neighbors.js",
     "rootfs-overlay/usr/sbin/u60-wifi-mgr",
     "rootfs-overlay/usr/libexec/u60-wifi-hapd.sh",
+    "rootfs-overlay/www/luci-static/resources/view/u60/wifi.js",
     "native-screen/src/ui_main.c",
     "src/u60-voiced.c",
     "scripts/build-from-source.sh",
@@ -210,6 +212,14 @@ def run_dryrun_patches(tmp_root: Path, self_dir: Path, res: AuditResult) -> None
                 str(tmp_root / "rootfs-overlay/usr/libexec/u60-wifi-hapd.sh"),
             ],
         ),
+        (
+            "patch-u60-wifi-idle.py",
+            [
+                sys.executable,
+                str(tools / "patch-u60-wifi-idle.py"),
+                str(tmp_root),
+            ],
+        ),
     ]
     for name, cmd in patch_jobs:
         r = run_cmd(cmd)
@@ -303,8 +313,8 @@ def check_invariants(root: Path, stage: str, res: AuditResult) -> None:
         if "msleep(100);" not in ts_c:
             errs.append("sitronix_mu5250_ts.c missing msleep(100);")
         m_rst = re.search(r"static void sitronix_hw_reset\b.*?\n\}", ts_c, flags=re.S)
-        if m_rst and "msleep(55);" in m_rst.group(0):
-            errs.append("sitronix_hw_reset still uses msleep(55);")
+        if m_rst and ("msleep(55);" in m_rst.group(0) or "msleep(85);" in m_rst.group(0)):
+            errs.append("sitronix_hw_reset still uses msleep(55)/msleep(85);")
         if "u60-touch-probe-retry" not in ts_c:
             errs.append("sitronix_mu5250_ts.c missing u60-touch-probe-retry")
     if not scr:
@@ -319,7 +329,7 @@ def check_invariants(root: Path, stage: str, res: AuditResult) -> None:
     if errs:
         res.fail("Invariant 2: Touchscreen Warm-Boot", "; ".join(errs))
     else:
-        res.ok("Invariant 2: Touchscreen Warm-Boot", "msleep(100) + 3x probe retry + rebind guard + TZ env")
+        res.ok("Invariant 2: Touchscreen Warm-Boot", "msleep(100) + probe retry + rebind guard + TZ env")
 
     # 3. CPU Hygiene (Diag/Neighbors)
     ctl = read("rootfs-overlay/usr/bin/u60-ctl")
@@ -454,6 +464,32 @@ def check_invariants(root: Path, stage: str, res: AuditResult) -> None:
     else:
         detail = "no openclash/mihomo/wireguard/bluez/sngrep enabled" if stage == "post-patch" else "stage5 config present"
         res.ok("Invariant 7: Zero Bloat Guard", detail)
+
+    # 8. Wi-Fi Idle-Sleep & Wake Safety
+    wifi_js_p = root / "rootfs-overlay/www/luci-static/resources/view/u60/wifi.js"
+    wifi_js = read("rootfs-overlay/www/luci-static/resources/view/u60/wifi.js")
+    errs = []
+    if not core_patch or "SW_CLEAR_FLUSH_MODE" not in core_patch:
+        errs.append("core patch missing SW_CLEAR_FLUSH_MODE")
+    if not wmgr:
+        errs.append("missing u60-wifi-mgr")
+    else:
+        for tok in ("IDLE_WAKING_FILE", "u60-wifi-idle-wake-fix", "pcie_wake_failed", "/usr/sbin/u60-net-opt"):
+            if tok not in wmgr:
+                errs.append(f"u60-wifi-mgr missing {tok}")
+    if not wifi_js:
+        errs.append("missing wifi.js")
+    else:
+        for tok in ("u60-wifi-idle-ui-fix", "idlePendUntil", "wakePendUntil", "max-width:100%"):
+            if tok not in wifi_js:
+                errs.append(f"wifi.js missing {tok}")
+        ok_js, js_err = check_js_syntax(wifi_js_p)
+        if not ok_js:
+            errs.append(f"wifi.js node --check failed: {js_err}")
+    if errs:
+        res.fail("Invariant 8: Wi-Fi Idle-Sleep & Wake Safety", "; ".join(errs))
+    else:
+        res.ok("Invariant 8: Wi-Fi Idle-Sleep & Wake Safety", "SW_CLEAR_FLUSH_MODE + idle-wake-fix + u60-net-opt + wifi.js guards")
 
 
 def render_report(
