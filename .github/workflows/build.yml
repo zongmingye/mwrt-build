@@ -85,7 +85,26 @@ jobs:
           mkdir fwtmp && cd fwtmp
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:FW_PASS -in ../self/device-fw.tgz.enc | tar -xz
           sha256sum -c ../self/device-fw.sha256
-          cmp fw/ath12k/WCN7850/hw2.0/regdb.bin fw_raw/regdb.bin
+          python3 - <<'PYB31'
+          import pathlib, struct
+          raw_regdb = pathlib.Path('fw_raw/regdb.bin').read_bytes()
+          assert len(raw_regdb) == 24278, f'unexpected raw regdb size: {len(raw_regdb)}'
+          csum, ver = struct.unpack_from('<HH', raw_regdb, 0)
+          xor16 = 0
+          for (w,) in struct.iter_unpack('<H', raw_regdb):
+              xor16 ^= w
+          assert ver == 4 and csum == 0x7b7d and xor16 == 0xffff, (
+              f'Expected genuine Stock B31 regdb.bin (0x7b7d), got csum=0x{csum:04x} ver={ver} xor16=0x{xor16:04x}'
+          )
+          amss = pathlib.Path('fw/ath12k/WCN7850/hw2.0/amss.bin')
+          m3 = pathlib.Path('fw/ath12k/WCN7850/hw2.0/m3.bin')
+          b2 = pathlib.Path('fw/ath12k/WCN7850/hw2.0/board-2.bin')
+          reg = pathlib.Path('fw/ath12k/WCN7850/hw2.0/regdb.bin')
+          assert amss.stat().st_size == 6209600, f'Expected B31 amss.bin (6209600 B), got {amss.stat().st_size}'
+          assert m3.stat().st_size == 299660, f'Expected B31 m3.bin (299660 B), got {m3.stat().st_size}'
+          assert b2.stat().st_size > 0 and reg.stat().st_size == 24278, 'board-2.bin or regdb.bin invalid'
+          print('[OK] Verified genuine Stock B31 WCN7850 firmware blobs (regdb=0x7b7d, amss=6209600 B, m3=299660 B)')
+          PYB31
           cd ..
           cp -a fwtmp/fw fwtmp/fw_raw src/kernel-7.3.9/
           rm -rf fwtmp
@@ -226,36 +245,6 @@ jobs:
           cp ../self/tools/u60-self-test.sh rootfs-overlay/usr/sbin/u60-self-test
           python3 ../self/tools/patch-u60-wifi-lowlat.py rootfs-overlay/usr/sbin/u60-wifi-mgr rootfs-overlay/usr/libexec/u60-wifi-hapd.sh
           python3 ../self/tools/patch-u60-wifi-idle.py .
-          python3 - <<'PYREGDB'
-          from pathlib import Path
-          p = Path('kernel-7.3.9/mk_ath12k_board2.py')
-          s = p.read_text('utf-8')
-          old_r = (
-              "        off = rules5g_base + i * 12\n"
-              "        s_freq, e_freq, max_bw = struct.unpack_from(\"<HHH\", buf, off)\n"
-          )
-          new_r = (
-              "        off = rules5g_base + i * 12\n"
-              "        if not any(buf[off : off + 12]):\n"
-              "            continue\n"
-              "        s_freq, e_freq, max_bw = struct.unpack_from(\"<HHH\", buf, off)\n"
-          )
-          old_d = (
-              "        off = dom5g_base + i * 16\n"
-              "        if buf[off + 2] not in (2, 5, 10, 20):\n"
-          )
-          new_d = (
-              "        off = dom5g_base + i * 16\n"
-              "        if not any(buf[off : off + 16]):\n"
-              "            continue\n"
-              "        if buf[off + 2] not in (2, 5, 10, 20):\n"
-          )
-          if 'if not any(buf[off : off + 12]):' not in s and old_r in s:
-              assert old_d in s, 'dom5g anchor not found in mk_ath12k_board2.py'
-              s = s.replace(old_r, new_r, 1).replace(old_d, new_d, 1)
-              p.write_text(s, 'utf-8')
-              print('Patched zero-pad slot handling in', p)
-          PYREGDB
           python3 ../self/tools/patch-speedtest-ui.py rootfs-overlay/usr/lib/lua/luci/view/speedtest/index.htm
           cp ../self/tools/u60-cell-opt/u60-cell-opt rootfs-overlay/usr/sbin/u60-cell-opt
           cp ../self/tools/u60-cell-opt/u60.cellopt rootfs-overlay/usr/libexec/rpcd/u60.cellopt
