@@ -713,9 +713,9 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
     uint8_t resp[512];
     size_t rlen = 0;
 
-    /* QMI_CAT_GET_CACHED_PROACTIVE_CMD (0x0024): TLV 0x01 = cmd_id (1=SetupMenu), TLV 0x10 = slot(1) */
-    uint8_t creq[10] = { 0x01, 0x01, 0x00, 0x01,  0x10, 0x01, 0x00, 0x01 };
-    if (qmi_send_req(m, QMI_CAT_GET_CACHED_CMD, creq, 8, resp, sizeof(resp), &rlen) == 0) {
+    /* QMI_CAT_GET_CACHED_PROACTIVE_CMD (0x0024): TLV 0x01 = u32 cmd_id (1=SetupMenu), TLV 0x10 = u8 slot (1) */
+    uint8_t creq[11] = { 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,  0x10, 0x01, 0x00, 0x01 };
+    if (qmi_send_req(m, QMI_CAT_GET_CACHED_CMD, creq, sizeof(creq), resp, sizeof(resp), &rlen) == 0) {
         const uint8_t *q = resp;
         size_t rem = rlen;
         while (rem >= 3) {
@@ -739,6 +739,50 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
             q += 3 + l; rem -= 3 + l;
         }
     }
+}
+
+static int qmi_cat_connect_and_register(qmi_cat_t *cat, uint32_t *active_mask_out, int max_tries) {
+    int rc = -1;
+    for (int t = 0; t < max_tries && !g_stop; t++) {
+        if (t > 0) sleep(1);
+        if (cat->fd >= 0) {
+            close(cat->fd);
+            cat->fd = -1;
+        }
+        cat->txn = 0;
+        if (qmi_discover_cat(cat) < 0) {
+            stk_log("[u60-stk-cat] discover QMI_CAT attempt %d/%d failed\n", t + 1, max_tries);
+            continue;
+        }
+        if (g_verbose) {
+            stk_log("[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat->addr.sq_node, cat->addr.sq_port);
+            qmi_cat_dump_diag(cat);
+        }
+        /* Only claim UI / menu / session-end / tone events we actually handle; never hijack
+         * SEND_SMS (1<<5) or BIP (1<<17..20) away from the Qualcomm modem. */
+        uint32_t mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
+                        CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
+                        CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE;
+        if (qmi_cat_register_events(cat, mask, 0x03) == 0) {
+            if (active_mask_out) *active_mask_out = mask;
+            return 0;
+        }
+        mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
+               CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
+               CAT_EVT_END_PROACTIVE;
+        if (qmi_cat_register_events(cat, mask, 0x03) == 0 ||
+            qmi_cat_register_events(cat, mask, 0) == 0) {
+            if (active_mask_out) *active_mask_out = mask;
+            return 0;
+        }
+        rc = -1;
+    }
+    return rc;
+}
+
+static int qmi_cat_reconnect(qmi_cat_t *cat, uint32_t *active_mask_out) {
+    stk_log("[u60-stk-cat] Reconnecting to QMI_CAT...\n");
+    return qmi_cat_connect_and_register(cat, active_mask_out, 5);
 }
 
 int main(int argc, char **argv) {
@@ -770,31 +814,11 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     qmi_cat_t cat = { .fd = -1 };
-    if (qmi_discover_cat(&cat) < 0) {
-        stk_log("[u60-stk-cat] ERROR: failed to discover QMI_CAT (svc 10) on QRTR node 3\n");
+    uint32_t active_mask = 0;
+    if (qmi_cat_connect_and_register(&cat, &active_mask, 5) != 0) {
+        stk_log("[u60-stk-cat] ERROR: failed to connect/register QMI_CAT (svc 10) on QRTR node 3\n");
+        if (cat.fd >= 0) close(cat.fd);
         return 1;
-    }
-    if (g_verbose) {
-        stk_log("[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat.addr.sq_node, cat.addr.sq_port);
-        qmi_cat_dump_diag(&cat);
-    }
-
-    /* Only claim UI / menu / session-end / tone events we actually handle; never hijack
-     * SEND_SMS (1<<5) or BIP (1<<17..20) away from the Qualcomm modem. */
-    uint32_t mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-                    CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
-                    CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE;
-    if (qmi_cat_register_events(&cat, mask, 0x03) != 0) {
-        mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-               CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
-               CAT_EVT_END_PROACTIVE;
-        if (qmi_cat_register_events(&cat, mask, 0x03) != 0) {
-            if (qmi_cat_register_events(&cat, mask, 0) != 0) {
-                stk_log("[u60-stk-cat] ERROR: QMI_CAT_SET_EVENT_REPORT failed\n");
-                close(cat.fd);
-                return 1;
-            }
-        }
     }
 
     if (auto_menu_id > 0) {
@@ -803,6 +827,8 @@ int main(int argc, char **argv) {
     }
 
     int srv_fd = setup_unix_server();
+    /* Wake sleeping u60-screen-ui so it connects to our fresh socket immediately */
+    (void)system("kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true");
     int cli_fd = -1;
     stk_prompt_t cur = {0};
 
@@ -874,6 +900,12 @@ int main(int argc, char **argv) {
                 struct sockaddr_qrtr from;
                 socklen_t flen = sizeof(from);
                 n = recvfrom(cat.fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    stk_log("[u60-stk-cat] QRTR recvfrom error (%d: %s), reconnecting\n", errno, strerror(errno));
+                    memset(&cur, 0, sizeof(cur));
+                    qmi_cat_reconnect(&cat, &active_mask);
+                    continue;
+                }
             }
             if (g_verbose && n >= 7) {
                 stk_log("[u60-stk-cat] RX QMI ctrl=0x%02x txn=0x%04x msg=0x%04x len=%zd\n",
@@ -1047,27 +1079,38 @@ int main(int argc, char **argv) {
                     int mid = atoi(line + 9);
                     if (mid > 0 && mid <= 255) {
                         if (cur.active && cur.uim_ref_id != 0xdeadbeef) {
-                            qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                            int trc = qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                            if (trc == -1 && qmi_cat_reconnect(&cat, &active_mask) == 0)
+                                (void)qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
                             memset(&cur, 0, sizeof(cur));
                         }
-                        qmi_cat_select_menu(&cat, 1, (uint8_t)mid);
+                        int mrc = qmi_cat_select_menu(&cat, 1, (uint8_t)mid);
+                        if (mrc == -1 && qmi_cat_reconnect(&cat, &active_mask) == 0)
+                            (void)qmi_cat_select_menu(&cat, 1, (uint8_t)mid);
                     }
                 } else if (cur.active) {
                     if (!strncmp(line, "OK", 2)) {
                         const char *arg = (line[2] == ' ') ? (line + 3) : "";
-                        if (cur.uim_ref_id != 0xdeadbeef)
-                            qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
-                        else if (g_verbose)
+                        if (cur.uim_ref_id != 0xdeadbeef) {
+                            int trc = qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
+                            if (trc == -1 && qmi_cat_reconnect(&cat, &active_mask) == 0)
+                                (void)qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
+                        } else if (g_verbose)
                             stk_log("[u60-stk-cat] TEST-PIN received OK (len=%zu)\n", strlen(arg));
                         memset(&cur, 0, sizeof(cur));
                     } else if (!strncmp(line, "ITEM ", 5)) {
-                        if (cur.uim_ref_id != 0xdeadbeef)
-                            qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
+                        if (cur.uim_ref_id != 0xdeadbeef) {
+                            int trc = qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
+                            if (trc == -1 && qmi_cat_reconnect(&cat, &active_mask) == 0)
+                                (void)qmi_cat_send_tr(&cat, &cur, STK_RES_OK, NULL, (uint8_t)atoi(line + 5));
+                        }
                         memset(&cur, 0, sizeof(cur));
                     } else if (!strncmp(line, "CANCEL", 6)) {
-                        if (cur.uim_ref_id != 0xdeadbeef)
-                            qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
-                        else if (g_verbose)
+                        if (cur.uim_ref_id != 0xdeadbeef) {
+                            int trc = qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                            if (trc == -1 && qmi_cat_reconnect(&cat, &active_mask) == 0)
+                                (void)qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+                        } else if (g_verbose)
                             stk_log("[u60-stk-cat] TEST-PIN received CANCEL\n");
                         memset(&cur, 0, sizeof(cur));
                     }
@@ -1077,7 +1120,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (cur.active) qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
+    if (cur.active && cur.uim_ref_id != 0xdeadbeef)
+        qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
     qmi_cat_register_events(&cat, 0, 0);
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);

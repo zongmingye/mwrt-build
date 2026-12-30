@@ -624,11 +624,20 @@ static void stk_try_connect(void)
     g_stk_fd = fd;
 }
 
-static void stk_send_reply(const char *msg)
+static int stk_send_reply(const char *msg)
 {
-    if (g_stk_fd >= 0 && msg) {
-        (void)write(g_stk_fd, msg, strlen(msg));
+    if (!msg) return -1;
+    if (g_stk_fd < 0) stk_try_connect();
+    if (g_stk_fd < 0) return -1;
+    size_t len = strlen(msg);
+    ssize_t w = write(g_stk_fd, msg, len);
+    if (w <= 0) {
+        close(g_stk_fd);
+        g_stk_fd = -1;
+        stk_try_connect();
+        if (g_stk_fd >= 0) w = write(g_stk_fd, msg, len);
     }
+    return (w > 0) ? 0 : -1;
 }
 
 static int stk_poll_read(ui_nav_t *nv, uint32_t now_ms)
@@ -639,6 +648,11 @@ static int stk_poll_read(ui_nav_t *nv, uint32_t now_ms)
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
         close(g_stk_fd);
         g_stk_fd = -1;
+        if (nv->stk_open) {
+            nv->stk_open = 0;
+            memset(nv->stk_pin, 0, sizeof(nv->stk_pin));
+            return 1;
+        }
         return 0;
     }
     if (n <= 0) return 0;
@@ -1912,13 +1926,11 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         break;
     }
     case ACT_STK_MENU_SEL: {
-        stk_try_connect();
-        if (g_stk_fd < 0) {
-            show_toast(nv, "SIM 卡应用服务未就绪", now_ms);
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "MENU_SEL %d\\n", param);
+        if (stk_send_reply(cmd) < 0) {
+            show_toast(nv, "SIM 卡应用服务未就绪，请稍后重试", now_ms);
         } else {
-            char cmd[32];
-            snprintf(cmd, sizeof(cmd), "MENU_SEL %d\\n", param);
-            stk_send_reply(cmd);
             show_toast(nv, "正在唤起 SIM 卡菜单...", now_ms);
         }
         break;
@@ -2427,6 +2439,7 @@ else:
 s = s.replace(poll_anchor, """        stk_try_connect();
         int stk_ev = stk_poll_read(&nv, now);
         if (stk_ev == 2) {
+            passive_wake = 0;
             if (!screen_on) {
                 wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0, 0);
             } else {
@@ -2434,6 +2447,11 @@ s = s.replace(poll_anchor, """        stk_try_connect();
             }
             dirty = 1;
         } else if (stk_ev == 1) {
+            dirty = 1;
+        }
+        if (nv.stk_open && !ms_before(now, nv.stk_deadline)) {
+            nv.stk_open = 0;
+            memset(nv.stk_pin, 0, sizeof(nv.stk_pin));
             dirty = 1;
         }
         if (nv.sms_popup_open && !ms_before(now, nv.sms_popup_until)) {
@@ -2478,6 +2496,7 @@ assert after_poll_anchor in s, "missing after_poll anchor"
 s = s.replace(after_poll_anchor, """        if (pr > 0 && idx_stk >= 0 && (pfds[idx_stk].revents & (POLLIN | POLLHUP | POLLERR))) {
             int se = stk_poll_read(&nv, now);
             if (se == 2) {
+                passive_wake = 0;
                 if (!screen_on)
                     wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0, 0);
                 else
@@ -2488,6 +2507,15 @@ s = s.replace(after_poll_anchor, """        if (pr > 0 && idx_stk >= 0 && (pfds[
             }
         }
         if (pr > 0 && idx_wp >= 0 && (pfds[idx_wp].revents & POLLIN)) {""", 1)
+
+# 7d. Keep screen awake while an STK modal is open & never sleep forever with disconnected g_stk_fd
+stk_keep_anchor = "            if (call_ui_live) {\n                last_input_ms = now;"
+assert stk_keep_anchor in s, "missing call_ui_live anchor"
+s = s.replace(stk_keep_anchor, "            if (nv.stk_open) {\n                last_input_ms = now;\n                passive_wake = 0;\n            }\n" + stk_keep_anchor, 1)
+
+sleep_to_anchor = "        int timeout_ms = !screen_on ? -1 :"
+assert sleep_to_anchor in s, "missing sleep timeout_ms anchor"
+s = s.replace(sleep_to_anchor, "        int timeout_ms = !screen_on ? (g_stk_fd < 0 ? 2000 : -1) :", 1)
 
 p.write_text(s, "utf-8")
 print("Successfully patched", p)

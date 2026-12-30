@@ -187,6 +187,34 @@ def patch_neighbors_js(root: Path) -> None:
     print(f"[patch-u60-touch-cpu] Patched {p} (pause stream-neighbors when document.hidden)")
 
 
+def patch_shutdown_stk(root: Path) -> None:
+    """Ensure /sbin/reboot and /sbin/poweroff gracefully SIGTERM u60-stk-cat before hard reset/poweroff."""
+    for rel_o, rel_l, old, new in (
+        (
+            "rootfs-overlay/sbin/reboot",
+            "sbin/reboot",
+            "killall -TERM u60-modemd u60-screen-ui tailscaled 2>/dev/null || :",
+            "killall -TERM u60-stk-cat u60-modemd u60-screen-ui tailscaled 2>/dev/null || :",
+        ),
+        (
+            "rootfs-overlay/sbin/poweroff",
+            "sbin/poweroff",
+            "killall -TERM u60-modemd tailscaled 2>/dev/null || :",
+            "killall -TERM u60-stk-cat u60-modemd tailscaled 2>/dev/null || :",
+        ),
+    ):
+        p = resolve(root, rel_o, rel_l)
+        if not p.is_file():
+            continue
+        s = p.read_text("utf-8")
+        if new in s:
+            print(f"[patch-u60-touch-cpu] Already patched: {p}")
+            continue
+        if old in s:
+            p.write_text(s.replace(old, new, 1), "utf-8")
+            print(f"[patch-u60-touch-cpu] Patched {p} (SIGTERM u60-stk-cat before shutdown)")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <target-root>", file=sys.stderr)
@@ -197,6 +225,7 @@ def main() -> int:
     patch_u60_ctl(root)
     patch_voice_env(root)
     patch_neighbors_js(root)
+    patch_shutdown_stk(root)
     return 0
 
 
