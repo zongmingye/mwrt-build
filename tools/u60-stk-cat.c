@@ -14,6 +14,7 @@
 #include <linux/qrtr.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,8 +53,11 @@
 
 #define STK_SOCK_PATH "/tmp/u60-stk-cat.sock"
 #define STK_MENU_JSON "/tmp/u60-stk-menu.json"
+#define STK_LOG_PATH  "/tmp/u60-stk-cat.log"
+#define STK_LOG_MAX   (128 * 1024)
 
 /* 3GPP TS 31.111 Proactive Command Types */
+#define STK_CMD_PLAY_TONE          0x20
 #define STK_CMD_DISPLAY_TEXT       0x21
 #define STK_CMD_GET_INKEY          0x22
 #define STK_CMD_GET_INPUT          0x23
@@ -66,10 +70,41 @@
 #define STK_RES_USER_TERMINATED 0x10
 #define STK_RES_USER_BACK       0x11
 #define STK_RES_NO_RESPONSE     0x12
+#define STK_RES_BEYOND_CAP      0x30
 
 static volatile sig_atomic_t g_stop = 0;
 static bool g_verbose = false;
 static bool g_interactive = false;
+
+static void stk_log(const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    fputs(msg, stderr);
+    fflush(stderr);
+
+    struct stat st;
+    int flags = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
+    if (stat(STK_LOG_PATH, &st) == 0 && st.st_size >= STK_LOG_MAX) {
+        flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+    }
+    int fd = open(STK_LOG_PATH, flags, 0600);
+    if (fd < 0) return;
+
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    char hdr[32];
+    int hlen = snprintf(hdr, sizeof(hdr), "[%04d-%02d-%02d %02d:%02d:%02d] ",
+                        lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                        lt.tm_hour, lt.tm_min, lt.tm_sec);
+    if (hlen > 0) (void)write(fd, hdr, (size_t)hlen);
+    (void)write(fd, msg, strlen(msg));
+    close(fd);
+}
 
 static void on_sig(int sig) {
     (void)sig;
@@ -509,7 +544,7 @@ static int qmi_send_req(qmi_cat_t *m, uint16_t msg_id, const uint8_t *payload, s
                 uint16_t res = le16(q + 3);
                 uint16_t err = le16(q + 5);
                 if (res != 0) {
-                    fprintf(stderr, "[u60-stk-cat] QMI 0x%04x error=0x%04x\n", msg_id, err);
+                    stk_log("[u60-stk-cat] QMI 0x%04x error=0x%04x\n", msg_id, err);
                     return (int)err;
                 }
                 return 0;
@@ -545,7 +580,7 @@ static int qmi_cat_register_events(qmi_cat_t *m, uint32_t mask, uint8_t slot_mas
             if (t == 0x10 && l == 4) err_mask = le32(q + 3);
             q += 3 + l; rem -= 3 + l;
         }
-        fprintf(stderr, "[u60-stk-cat] SET_EVENT_REPORT OK (requested=0x%08x, err_mask=0x%08x, slot_mask=0x%02x)\n",
+        stk_log("[u60-stk-cat] SET_EVENT_REPORT OK (requested=0x%08x, err_mask=0x%08x, slot_mask=0x%02x)\n",
                 mask, err_mask, slot_mask);
     }
     return rc;
@@ -574,7 +609,7 @@ static int qmi_cat_send_tr(qmi_cat_t *m, const stk_prompt_t *p, uint8_t result,
     memset(tr, 0, sizeof(tr));
     memset(req, 0, sizeof(req));
     if (g_verbose) {
-        fprintf(stderr, "[u60-stk-cat] SEND_TR ref=0x%x cmd=0x%02x res=0x%02x -> rc=%d\n",
+        stk_log("[u60-stk-cat] SEND_TR ref=0x%x cmd=0x%02x res=0x%02x -> rc=%d\n",
                 p->uim_ref_id, p->cmd_type, result, rc);
     }
     return rc;
@@ -670,7 +705,7 @@ static int qmi_cat_select_menu(qmi_cat_t *m, uint8_t slot, uint8_t item_id) {
     req[pos++] = 0x10; put16(req + pos, 1); pos += 2;
     req[pos++] = slot ? slot : 1;
     int rc = qmi_send_req(m, QMI_CAT_SEND_ENVELOPE_CMD, req, pos, NULL, 0, NULL);
-    fprintf(stderr, "[u60-stk-cat] SEND_ENVELOPE(MenuSelection item=%u slot=%u) -> rc=%d\n", item_id, slot, rc);
+    stk_log("[u60-stk-cat] SEND_ENVELOPE(MenuSelection item=%u slot=%u) -> rc=%d\n", item_id, slot, rc);
     return rc;
 }
 
@@ -694,9 +729,9 @@ static void qmi_cat_dump_diag(qmi_cat_t *m) {
                     if (parse_proactive_cmd(q + 9, raw_len, ref_id, 1, &menu)) {
                         save_setup_menu_json(&menu);
                         if (g_verbose) {
-                            fprintf(stderr, "[u60-stk-cat] CACHED_SETUP_MENU: \"%s\" (%d items)\n", menu.text, menu.item_count);
+                            stk_log("[u60-stk-cat] CACHED_SETUP_MENU: \"%s\" (%d items)\n", menu.text, menu.item_count);
                             for (int k = 0; k < menu.item_count; k++)
-                                fprintf(stderr, "    item[%u (0x%02x)]: %s\n", menu.item_ids[k], menu.item_ids[k], menu.item_labels[k]);
+                                stk_log("    item[%u (0x%02x)]: %s\n", menu.item_ids[k], menu.item_ids[k], menu.item_labels[k]);
                         }
                     }
                 }
@@ -736,27 +771,26 @@ int main(int argc, char **argv) {
 
     qmi_cat_t cat = { .fd = -1 };
     if (qmi_discover_cat(&cat) < 0) {
-        fprintf(stderr, "[u60-stk-cat] ERROR: failed to discover QMI_CAT (svc 10) on QRTR node 3\n");
+        stk_log("[u60-stk-cat] ERROR: failed to discover QMI_CAT (svc 10) on QRTR node 3\n");
         return 1;
     }
     if (g_verbose) {
-        fprintf(stderr, "[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat.addr.sq_node, cat.addr.sq_port);
+        stk_log("[u60-stk-cat] Connected to QMI_CAT node=%u port=%u\n", cat.addr.sq_node, cat.addr.sq_port);
         qmi_cat_dump_diag(&cat);
     }
 
+    /* Only claim UI / menu / session-end / tone events we actually handle; never hijack
+     * SEND_SMS (1<<5) or BIP (1<<17..20) away from the Qualcomm modem. */
     uint32_t mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-                    CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM | CAT_EVT_SEND_SMS |
-                    CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE |
-                    CAT_EVT_OPEN_CHANNEL | CAT_EVT_CLOSE_CHANNEL |
-                    CAT_EVT_SEND_DATA | CAT_EVT_RECEIVE_DATA;
+                    CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
+                    CAT_EVT_END_PROACTIVE | CAT_EVT_PLAY_TONE;
     if (qmi_cat_register_events(&cat, mask, 0x03) != 0) {
-        /* Fallback to UI + SendSMS + EndProactive if BIP bits rejected */
         mask = CAT_EVT_DISPLAY_TEXT | CAT_EVT_GET_INKEY | CAT_EVT_GET_INPUT |
-               CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM | CAT_EVT_SEND_SMS |
+               CAT_EVT_SETUP_MENU | CAT_EVT_SELECT_ITEM |
                CAT_EVT_END_PROACTIVE;
         if (qmi_cat_register_events(&cat, mask, 0x03) != 0) {
             if (qmi_cat_register_events(&cat, mask, 0) != 0) {
-                fprintf(stderr, "[u60-stk-cat] ERROR: QMI_CAT_SET_EVENT_REPORT failed\n");
+                stk_log("[u60-stk-cat] ERROR: QMI_CAT_SET_EVENT_REPORT failed\n");
                 close(cat.fd);
                 return 1;
             }
@@ -809,7 +843,7 @@ int main(int argc, char **argv) {
 
     while (!g_stop) {
         if (cur.active && now_ms() >= cur.deadline_ms) {
-            if (g_verbose) fprintf(stderr, "[u60-stk-cat] Prompt ref=0x%x timed out -> sending NO_RESPONSE\n", cur.uim_ref_id);
+            if (g_verbose) stk_log("[u60-stk-cat] Prompt ref=0x%x timed out -> sending NO_RESPONSE\n", cur.uim_ref_id);
             qmi_cat_send_tr(&cat, &cur, STK_RES_NO_RESPONSE, NULL, 0);
             memset(&cur, 0, sizeof(cur));
             if (cli_fd >= 0) {
@@ -842,7 +876,7 @@ int main(int argc, char **argv) {
                 n = recvfrom(cat.fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
             }
             if (g_verbose && n >= 7) {
-                fprintf(stderr, "[u60-stk-cat] RX QMI ctrl=0x%02x txn=0x%04x msg=0x%04x len=%zd\n",
+                stk_log("[u60-stk-cat] RX QMI ctrl=0x%02x txn=0x%04x msg=0x%04x len=%zd\n",
                         rx[0], le16(rx + 1), le16(rx + 3), n);
             }
             if (n >= 7 && rx[0] == 0x04 && le16(rx + 3) == QMI_CAT_EVENT_REPORT_IND) {
@@ -859,9 +893,12 @@ int main(int argc, char **argv) {
                     uint16_t l = le16(q + 1);
                     if (3u + l > rem) break;
                     if (g_verbose) {
-                        fprintf(stderr, "  TLV[0x%02x len=%u] ", t, l);
-                        for (uint16_t k = 0; k < l && k < 64; k++) fprintf(stderr, "%02x", q[3 + k]);
-                        fprintf(stderr, "\n");
+                        char hexbuf[256];
+                        size_t hp = 0;
+                        for (uint16_t k = 0; k < l && k < 64 && hp + 3 < sizeof(hexbuf); k++)
+                            hp += (size_t)snprintf(hexbuf + hp, sizeof(hexbuf) - hp, "%02x", q[3 + k]);
+                        hexbuf[hp] = '\0';
+                        stk_log("  TLV[0x%02x len=%u] %s\n", t, l, hexbuf);
                     }
                     if (t == 0x50 && l >= 1) slot = q[3];
                     else if (t == 0x22 && l == 1) slot = q[3];
@@ -876,7 +913,7 @@ int main(int argc, char **argv) {
                 }
 
                 if (is_end) {
-                    if (g_verbose) fprintf(stderr, "[u60-stk-cat] End Proactive Session (slot=%u)\n", slot);
+                    if (g_verbose) stk_log("[u60-stk-cat] End Proactive Session (slot=%u)\n", slot);
                     memset(&cur, 0, sizeof(cur));
                     if (cli_fd >= 0) {
                         const char *clr = "{\"active\":false}\n";
@@ -889,17 +926,22 @@ int main(int argc, char **argv) {
                         stk_prompt_t next;
                         if (parse_proactive_cmd(cmd_tlv + 6, raw_len, ref_id, slot, &next)) {
                             if (g_verbose) {
-                                fprintf(stderr, "[u60-stk-cat] IND tlv=0x%02x slot=%u ref=0x%x cmd=0x%02x qual=0x%02x min=%u max=%u hide=%d text=\"%s\"\n",
+                                stk_log("[u60-stk-cat] IND tlv=0x%02x slot=%u ref=0x%x cmd=0x%02x qual=0x%02x min=%u max=%u hide=%d text=\"%s\"\n",
                                         cmd_tlv_type, next.slot, next.uim_ref_id, next.cmd_type, next.cmd_qual,
                                         next.min_len, next.max_len, next.hide_input, next.text);
                                 for (int k = 0; k < next.item_count; k++)
-                                    fprintf(stderr, "    item[%u]: %s\n", next.item_ids[k], next.item_labels[k]);
+                                    stk_log("    item[%u]: %s\n", next.item_ids[k], next.item_labels[k]);
                             }
                             if (next.cmd_type == STK_CMD_PROVIDE_LOCAL_INFO) {
-                                /* Reply to Date-Time (0x03) / Language (0x04) via SEND_TR so SIM applet proceeds! */
-                                if (next.cmd_qual == 0x03 || next.cmd_qual == 0x04) {
-                                    qmi_cat_send_tr(&cat, &next, STK_RES_OK, NULL, 0);
-                                }
+                                /* Reply to Date-Time (0x03) / Language (0x04) with OK; reject other qualifiers promptly
+                                 * so the SIM applet never stalls waiting for a Terminal Response. */
+                                uint8_t lres = (next.cmd_qual == 0x03 || next.cmd_qual == 0x04) ? STK_RES_OK : STK_RES_BEYOND_CAP;
+                                qmi_cat_send_tr(&cat, &next, lres, NULL, 0);
+                                continue;
+                            }
+                            if (next.cmd_type == STK_CMD_PLAY_TONE) {
+                                /* Acknowledge tone immediately without overwriting UI modal state. */
+                                qmi_cat_send_tr(&cat, &next, STK_RES_OK, NULL, 0);
                                 continue;
                             }
                             if (next.cmd_type == STK_CMD_SETUP_MENU) {
@@ -909,6 +951,15 @@ int main(int argc, char **argv) {
                                     auto_menu_id = 0;
                                     qmi_cat_select_menu(&cat, next.slot, (uint8_t)id);
                                 }
+                                continue;
+                            }
+                            if (next.cmd_type != STK_CMD_DISPLAY_TEXT &&
+                                next.cmd_type != STK_CMD_GET_INKEY &&
+                                next.cmd_type != STK_CMD_GET_INPUT &&
+                                next.cmd_type != STK_CMD_SELECT_ITEM) {
+                                stk_log("[u60-stk-cat] Unsupported non-UI cmd=0x%02x qual=0x%02x -> BEYOND_CAP\n",
+                                        next.cmd_type, next.cmd_qual);
+                                qmi_cat_send_tr(&cat, &next, STK_RES_BEYOND_CAP, NULL, 0);
                                 continue;
                             }
                             if (next.cmd_type == STK_CMD_DISPLAY_TEXT && next.immediate_resp) {
@@ -971,6 +1022,7 @@ int main(int argc, char **argv) {
             if (nfd >= 0) {
                 if (cli_fd >= 0) close(cli_fd);
                 cli_fd = nfd;
+                if (g_verbose) stk_log("[u60-stk-cat] UI client connected (fd=%d)\n", cli_fd);
                 if (cur.active) {
                     char jbuf[2048];
                     format_prompt_json(&cur, jbuf, sizeof(jbuf));
@@ -985,6 +1037,7 @@ int main(int argc, char **argv) {
             char line[256] = {0};
             ssize_t rn = read(cli_fd, line, sizeof(line) - 1);
             if (rn <= 0) {
+                if (g_verbose) stk_log("[u60-stk-cat] UI client disconnected\n");
                 close(cli_fd);
                 cli_fd = -1;
             } else {
@@ -1005,7 +1058,7 @@ int main(int argc, char **argv) {
                         if (cur.uim_ref_id != 0xdeadbeef)
                             qmi_cat_send_tr(&cat, &cur, STK_RES_OK, arg, 0);
                         else if (g_verbose)
-                            fprintf(stderr, "[u60-stk-cat] TEST-PIN received OK (len=%zu)\n", strlen(arg));
+                            stk_log("[u60-stk-cat] TEST-PIN received OK (len=%zu)\n", strlen(arg));
                         memset(&cur, 0, sizeof(cur));
                     } else if (!strncmp(line, "ITEM ", 5)) {
                         if (cur.uim_ref_id != 0xdeadbeef)
@@ -1015,7 +1068,7 @@ int main(int argc, char **argv) {
                         if (cur.uim_ref_id != 0xdeadbeef)
                             qmi_cat_send_tr(&cat, &cur, STK_RES_USER_TERMINATED, NULL, 0);
                         else if (g_verbose)
-                            fprintf(stderr, "[u60-stk-cat] TEST-PIN received CANCEL\n");
+                            stk_log("[u60-stk-cat] TEST-PIN received CANCEL\n");
                         memset(&cur, 0, sizeof(cur));
                     }
                 }
