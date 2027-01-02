@@ -199,6 +199,13 @@ if strings /usr/sbin/u60-screen-ui 2>/dev/null | grep -q "u60-weather.state" && 
 else
     fail "u60-screen-ui missing custom feature markers"
 fi
+if grep -q "u60-sms-merge-v1" /usr/bin/u60-ctl 2>/dev/null && \
+   grep -q "u60-sms-merge-v1" /usr/sbin/u60-modemd 2>/dev/null && \
+   grep -q "last_attempt_date" /usr/sbin/u60-usage-ctl 2>/dev/null; then
+    ok "Long SMS merge (u60-ctl + u60-modemd) & daily quota query guard active"
+else
+    fail "Long SMS merge or daily quota query guard missing"
+fi
 TS_EV=$(awk '/N: Name="sitronix_ts_i2c"/{f=1} f && /H: Handlers=/{for(i=1;i<=NF;i++) if($i~/^event[0-9]+$/) print $i; exit}' /proc/bus/input/devices 2>/dev/null || true)
 UI_PID=$(pidof u60-screen-ui 2>/dev/null | awk '{print $1}')
 UI_HAS_TS=0

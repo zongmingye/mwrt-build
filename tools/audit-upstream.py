@@ -53,6 +53,12 @@ WATCHLIST = {
         "scripts/package-mwrt-installer.py",
         "configs/u60-b31-stage5.config",
     ],
+    "sms-merge": [
+        "rootfs-overlay/usr/bin/u60-ctl",
+        "rootfs-overlay/usr/sbin/u60-modemd",
+        "native-screen/include/state.h",
+        "native-screen/src/state.c",
+    ],
 }
 
 UI_CUSTOM_SYMBOLS = [
@@ -89,6 +95,9 @@ COPY_FILES = [
     "rootfs-overlay/usr/libexec/u60-wifi-hapd.sh",
     "rootfs-overlay/www/luci-static/resources/view/u60/wifi.js",
     "native-screen/src/ui_main.c",
+    "native-screen/include/state.h",
+    "native-screen/src/state.c",
+    "rootfs-overlay/usr/sbin/u60-modemd",
     "src/u60-voiced.c",
     "scripts/build-from-source.sh",
     "configs/u60-b31-stage5.config",
@@ -202,6 +211,10 @@ def run_dryrun_patches(tmp_root: Path, self_dir: Path, res: AuditResult) -> None
         (
             "patch-u60-touch-cpu.py",
             [sys.executable, str(tools / "patch-u60-touch-cpu.py"), str(tmp_root)],
+        ),
+        (
+            "patch-u60-sms-merge.py",
+            [sys.executable, str(tools / "patch-u60-sms-merge.py"), str(tmp_root)],
         ),
         (
             "patch-u60-wifi-lowlat.py",
@@ -490,6 +503,40 @@ def check_invariants(root: Path, stage: str, res: AuditResult) -> None:
         res.fail("Invariant 8: Wi-Fi Idle-Sleep & Wake Safety", "; ".join(errs))
     else:
         res.ok("Invariant 8: Wi-Fi Idle-Sleep & Wake Safety", "SW_CLEAR_FLUSH_MODE + idle-wake-fix + u60-net-opt + wifi.js guards")
+
+    # 9. Long SMS Concatenation & Merge
+    modemd = read("rootfs-overlay/usr/sbin/u60-modemd")
+    state_h = read("native-screen/include/state.h")
+    state_c = read("native-screen/src/state.c")
+    errs = []
+    if not ctl:
+        errs.append("missing u60-ctl")
+    else:
+        for tok in ("u60-sms-merge-v1", "merge_split_sms", "ids_csv"):
+            if tok not in ctl:
+                errs.append(f"u60-ctl missing {tok}")
+    if not modemd:
+        errs.append("missing u60-modemd")
+    else:
+        for tok in ("u60-sms-merge-v1", "prev_sms_raw_cnt"):
+            if tok not in modemd:
+                errs.append(f"u60-modemd missing {tok}")
+    if not state_h:
+        errs.append("missing native-screen/include/state.h")
+    else:
+        for tok in ("char ids[128];", "char text[4096];"):
+            if tok not in state_h:
+                errs.append(f"state.h missing {tok}")
+    if not state_c:
+        errs.append("missing native-screen/src/state.c")
+    elif "ids_csv" not in state_c:
+        errs.append("state.c missing ids_csv")
+    if not ui or "wlines[160][128]" not in ui:
+        errs.append("ui_main.c missing wlines[160][128]")
+    if errs:
+        res.fail("Invariant 9: Long SMS Merge", "; ".join(errs))
+    else:
+        res.ok("Invariant 9: Long SMS Merge", "u60-ctl + u60-modemd + state.h/c + wlines[160] active")
 
 
 def render_report(

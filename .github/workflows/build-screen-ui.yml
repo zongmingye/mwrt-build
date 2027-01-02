@@ -11,7 +11,9 @@ jobs:
       - name: Clone upstream Mwrt-Mu5250
         run: git clone --depth 1 https://github.com/Jack-bin183/Mwrt-Mu5250.git src
       - name: Patch native-screen/src/ui_main.c
-        run: python3 self/tools/patch-native-screen.py src/native-screen/src/ui_main.c
+        run: |
+          python3 self/tools/patch-u60-sms-merge.py src
+          python3 self/tools/patch-native-screen.py src/native-screen/src/ui_main.c
       - name: Compile u60-screen-ui and u60-stk-cat natively on ARM64 Alpine musl
         run: |
           docker run --rm -v "$PWD:/w" -w /w alpine:3.21 sh -c '

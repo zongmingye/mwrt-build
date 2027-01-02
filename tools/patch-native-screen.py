@@ -207,7 +207,7 @@ static void sms_delete_ids_async(const char *ids)
 {
     if (!ids || !*ids) return;
     /* Sanitize: allow only [a-z0-9:,] or "all" */
-    char clean[512];
+    char clean[1024];
     size_t j = 0;
     for (size_t i = 0; ids[i] && j + 1 < sizeof(clean); i++) {
         char c = ids[i];
@@ -348,6 +348,7 @@ typedef struct {
     char local_today[20];
     char local_month[20];
     char last_auto_date[16];
+    int  queried_today;
     char err[96];
 } usage_state_t;
 
@@ -601,9 +602,22 @@ static void usage_load_state(int force)
         else if (!strcmp(k, "local_today"))       snprintf(g_usg.local_today, sizeof(g_usg.local_today), "%s", v);
         else if (!strcmp(k, "local_month"))       snprintf(g_usg.local_month, sizeof(g_usg.local_month), "%s", v);
         else if (!strcmp(k, "last_auto_date"))    snprintf(g_usg.last_auto_date, sizeof(g_usg.last_auto_date), "%s", v);
+        else if (!strcmp(k, "queried_today"))     g_usg.queried_today = atoi(v);
         else if (!strcmp(k, "err"))               snprintf(g_usg.err, sizeof(g_usg.err), "%s", v);
     }
     fclose(fp);
+}
+
+static int usage_is_done_today(void)
+{
+    if (g_usg.queried_today) return 1;
+    if (!g_usg.last_auto_date[0]) return 0;
+    time_t now = time(NULL);
+    struct tm lt;
+    if (!localtime_r(&now, &lt) || lt.tm_year + 1900 < 2026) return 0;
+    char today[16];
+    snprintf(today, sizeof(today), "%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+    return strcmp(g_usg.last_auto_date, today) == 0;
 }
 
 static int g_stk_fd = -1;
@@ -1423,12 +1437,13 @@ static int draw_sub_usage(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t 
                  g_usg.dest[0] ? g_usg.dest : "10086");
         gfx_text_vcenter(g, FONT_UI, 12, 22, y + 22, cpill, RGB(125, 211, 252), 245, ALIGN_LEFT);
 
+        int done_today = usage_is_done_today();
         gfx_round_rect(g, 212, y + 9, 88, 26, 13,
-                       is_q ? RGB(71, 85, 105) : th->accent,
-                       235, RGB(255, 255, 255), 55);
+                       is_q ? RGB(71, 85, 105) : (done_today ? RGB(51, 65, 85) : th->accent),
+                       235, RGB(255, 255, 255), done_today ? 35 : 55);
         gfx_text_vcenter(g, FONT_UI, 11, 256, y + 22,
-                         is_q ? "查询中..." : "更新查询",
-                         RGB(255, 255, 255), 255, ALIGN_CENTER);
+                         is_q ? "查询中..." : (done_today ? "今日已查" : "更新查询"),
+                         done_today && !is_q ? th->txt_sub : RGB(255, 255, 255), 255, ALIGN_CENTER);
         if (!is_q) gfx_hit_add(g, 206, y + 5, 98, 34, ACT_USAGE_QUERY, 0);
     }
 
@@ -1535,7 +1550,7 @@ static int draw_sub_usage(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t 
     }
 
     gfx_text_vcenter(g, FONT_UI, 10, 160, y + 8,
-                     "每日开机自动查一次 · 点击右上角可手动更新",
+                     "套餐余量每天仅执行一次查询 · 防止重复发短信",
                      th->txt_muted, 210, ALIGN_CENTER);
     return y + 24;
 }
@@ -1738,7 +1753,7 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
     case ACT_SMS_POPUP_DEL:
         nv->sms_popup_open = 0;
         if (s->sms_n > 0 && s->sms[0].id[0]) {
-            sms_delete_ids_async(s->sms[0].id);
+            sms_delete_ids_async(s->sms[0].ids[0] ? s->sms[0].ids : s->sms[0].id);
             g_sms_refresh_at = now_ms + 1600;
             show_toast(nv, "正在删除该短信...", now_ms);
         } else {
@@ -1762,14 +1777,15 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         break;
     }
     case ACT_SMS_BATCH_DEL: {
-        char ids[512] = "";
+        char ids[1024] = "";
         int cnt = 0;
         int lim = s->sms_n > 64 ? 64 : s->sms_n;
         for (int i = 0; i < lim; i++) {
-            if ((g_sms_sel_mask & (1ULL << i)) && s->sms[i].id[0]) {
+            const char *did = s->sms[i].ids[0] ? s->sms[i].ids : s->sms[i].id;
+            if ((g_sms_sel_mask & (1ULL << i)) && did[0]) {
                 if (ids[0] && strlen(ids) + 1 < sizeof(ids)) strcat(ids, ",");
-                if (strlen(ids) + strlen(s->sms[i].id) + 1 < sizeof(ids)) {
-                    strcat(ids, s->sms[i].id);
+                if (strlen(ids) + strlen(did) + 1 < sizeof(ids)) {
+                    strcat(ids, did);
                     cnt++;
                 }
             }
@@ -1866,7 +1882,7 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         const u60_sms_t *slist = NULL;
         int scnt = get_sms_items_view(s, &fb_sms, &slist);
         if (param >= 0 && param < scnt && slist && slist[param].id[0]) {
-            sms_delete_ids_async(slist[param].id);
+            sms_delete_ids_async(slist[param].ids[0] ? slist[param].ids : slist[param].id);
             g_sms_refresh_at = now_ms + 1600;
             nv->subpage = SUB_SMS;
             nv->scroll_y = nv->sms_list_scroll_y;
@@ -2042,9 +2058,15 @@ s = s.replace(act_case_anchor, """    case ACT_SMS_POPUP_CLOSE:
         break;
     }
     case ACT_USAGE_QUERY:
-        usage_ctl_async("query");
-        g_usg_loaded_at = 0;
-        show_toast(nv, "已发查询短信，约 10-20 秒更新...", now_ms);
+        usage_load_state(1);
+        if (usage_is_done_today()) {
+            usage_ctl_async("refresh-ui");
+            show_toast(nv, "今日已查询套餐余量，每天仅执行一次", now_ms);
+        } else {
+            usage_ctl_async("query");
+            g_usg_loaded_at = 0;
+            show_toast(nv, "已发查询短信，约 10-20 秒更新...", now_ms);
+        }
         break;
     case ACT_USAGE_REFRESH:
         usage_ctl_async("refresh-ui");
@@ -2155,6 +2177,9 @@ s = s.replace(sms_list_anchor, '''    if (g_sms_batch_mode) {
 
 sms_detail_end_anchor = '    return y + body_h + 18;\n}'
 assert sms_detail_end_anchor in s, "missing draw_sub_sms_detail end anchor"
+old_wlines = '    static char wlines[96][128];\n    int nl = utf8_wrap_lines(m->text[0] ? m->text : "(空短信)", FONT_UI, 13, 274, wlines, 96);'
+assert old_wlines in s, "missing draw_sub_sms_detail wlines anchor"
+s = s.replace(old_wlines, '    static char wlines[160][128]; /* u60-sms-merge-v1 */\n    int nl = utf8_wrap_lines(m->text[0] ? m->text : "(空短信)", FONT_UI, 13, 274, wlines, 160);', 1)
 s = s.replace(sms_detail_end_anchor, '''    int y2 = y + body_h + 10;
     gfx_round_rect(g, 10, y2, 188, 40, 13, RGB(14, 116, 144), 240, RGB(56, 189, 248), 110);
     gfx_text_vcenter(g, FONT_UI, 13, 104, y2 + 20, "快捷回复", RGB(255, 255, 255), 255, ALIGN_CENTER);

@@ -140,6 +140,7 @@ jobs:
           python3 ../self/tools/patch-native-screen.py native-screen/src/ui_main.c
           python3 ../self/tools/patch-u60-voiced.py src/u60-voiced.c
           python3 ../self/tools/patch-u60-touch-cpu.py .
+          python3 ../self/tools/patch-u60-sms-merge.py .
           python3 - <<'PYCCACHE'
           from pathlib import Path
           p = Path('kernel-7.3.9/build_kernel_7_3_9.sh')
