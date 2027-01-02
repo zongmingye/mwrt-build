@@ -1252,7 +1252,7 @@ static int draw_sub_cellopt(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
     gfx_glass_card(g, 10, y, 300, 132, 16, is_locked || is_opt);
     {
         uint32_t bcol = is_opt ? RGB(217, 119, 6) : (is_locked ? RGB(22, 163, 74) : RGB(37, 99, 235));
-        const char *btxt = is_opt ? "寻优测速中" : (is_locked ? "已择优锁定" : "自动监测中");
+        const char *btxt = is_opt ? "寻优测速中" : (is_locked ? "已择优锁定" : "自动选频中");
         gfx_round_rect(g, 20, y + 11, 86, 24, 12, bcol, 235, RGB(255, 255, 255), 50);
         gfx_text_vcenter(g, FONT_UI, 11, 63, y + 23, btxt, RGB(255, 255, 255), 255, ALIGN_CENTER);
 
@@ -1299,9 +1299,9 @@ static int draw_sub_cellopt(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
                      g_co.ext_node[0] ? g_co.ext_node : "cnspeed",
                      g_co.ext_dl, g_co.ext_peak[0] ? g_co.ext_peak : g_co.ext_dl);
         else if (g_co.updated[0])
-            snprintf(ext, sizeof(ext), "更新 %s · 移动自动解锁已开启", g_co.updated);
+            snprintf(ext, sizeof(ext), "更新 %s · 默认自动选频", g_co.updated);
         else
-            snprintf(ext, sizeof(ext), "结合位置与测速择优 · 移动自动解锁");
+            snprintf(ext, sizeof(ext), "默认自动选频 · 点击下方手动择优锁定");
         utf8_fit_px(ext_fit, sizeof(ext_fit), ext, FONT_UI, 11, 278);
         gfx_text_vcenter(g, FONT_UI, 11, 20, y + 110, ext_fit, th->txt_sub, 235, ALIGN_LEFT);
     }

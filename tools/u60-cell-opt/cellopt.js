@@ -62,8 +62,8 @@ return view.extend({
 			'style': 'max-height:240px;overflow-y:auto;padding:10px 12px;border-radius:8px;background:rgba(0,0,0,0.04);font-size:12px;line-height:1.5;margin:0;white-space:pre-wrap;'
 		}, initLogs.length ? initLogs.join('\n') : '暂无日志');
 
-		var chkEnabled = E('input', { 'type': 'checkbox', 'checked': cfg.enabled !== false });
-		var chkAutoLock = E('input', { 'type': 'checkbox', 'checked': cfg.auto_lock !== false });
+		var chkEnabled = E('input', { 'type': 'checkbox', 'checked': cfg.enabled === true });
+		var chkAutoLock = E('input', { 'type': 'checkbox', 'checked': cfg.auto_lock === true });
 		var inpMinGain = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 0, 'max': 50, 'value': cfg.min_gain_pct != null ? cfg.min_gain_pct : 5, 'style': 'width:80px;' });
 		var inpRsrpDrop = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 5, 'max': 30, 'value': cfg.rsrp_drop_db != null ? cfg.rsrp_drop_db : 12, 'style': 'width:80px;' });
 		var inpSinrDrop = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'min': 3, 'max': 25, 'value': cfg.sinr_drop_db != null ? cfg.sinr_drop_db : 8, 'style': 'width:80px;' });
@@ -89,7 +89,7 @@ return view.extend({
 			btnUnlock.disabled = (!live.nr_locked && !running) ? true : null;
 
 			var badgeColor = running ? '#d97706' : (live.nr_locked ? '#16a34a' : '#2563eb');
-			var badgeText = running ? '正在寻优测速中...' : (live.nr_locked ? ('已择优锁定 PCI ' + live.locked_pci) : '自动聚合并监测中');
+			var badgeText = running ? '正在寻优测速中...' : (live.nr_locked ? ('已择优锁定 PCI ' + live.locked_pci) : ((res.config && res.config.enabled && res.config.auto_lock) ? '自动选频（后台巡检已开启）' : '默认自动选频'));
 
 			bannerEl.innerHTML = '';
 			bannerEl.appendChild(E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;' }, [
@@ -161,7 +161,7 @@ return view.extend({
 			btnUnlock.disabled = true;
 			callUnlock().then(function(r) {
 				if (r && r.ok) {
-					ui.addNotification(null, E('p', '已取消 5G 小区锁定，恢复自动聚合并监测。'), 'info');
+					ui.addNotification(null, E('p', '已取消 5G 小区锁定，恢复默认自动选频。'), 'info');
 				}
 				refresh();
 			});
@@ -201,7 +201,7 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, '智能择优锁小区'),
 			E('div', { 'class': 'cbi-map-descr' },
-				'综合邻区频点、同频干扰差、RSRP/SINR 与实测下载吞吐自动挑选最优 5G 小区锁定；检测到设备移动、信号恶化或脱网时自动取消锁定并重新择优（语音通话期间绝不打断）。'),
+				'默认由基带自动选频聚合，后台不主动切换小区；仅在您手动点击「立即择优测速并锁定」或在机身小屏选择候选小区时才执行切换与锁定。锁定状态下若持续脱网仍会自动解锁恢复网络（语音通话期间绝不打断）。'),
 			bannerEl,
 			E('div', { 'style': 'display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px;' }, [
 				btnOpt, btnUnlock, btnRefresh
@@ -228,11 +228,11 @@ return view.extend({
 				E('h3', {}, '自动移动监测与解锁策略'),
 				E('div', { 'class': 'cbi-section-node' }, [
 					E('div', { 'class': 'cbi-value' }, [
-						E('label', { 'class': 'cbi-value-title' }, '启用自动移动监测'),
+						E('label', { 'class': 'cbi-value-title' }, '启用后台移动监测与自动解锁（默认关闭）'),
 						E('div', { 'class': 'cbi-value-field' }, chkEnabled)
 					]),
 					E('div', { 'class': 'cbi-value' }, [
-						E('label', { 'class': 'cbi-value-title' }, '启用自动锁定最优小区'),
+						E('label', { 'class': 'cbi-value-title' }, '允许后台自动巡检并锁定小区（默认关闭）'),
 						E('div', { 'class': 'cbi-value-field' }, chkAutoLock)
 					]),
 					E('div', { 'class': 'cbi-value' }, [

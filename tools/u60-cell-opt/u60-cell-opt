@@ -34,8 +34,8 @@ const DL_URL_2 = 'http://download.taobaocdn.com/wireless/taobao4android/latest/7
 const PING_HOST = '223.5.5.5';
 
 const DEFAULT_CFG = {
-	enabled: true,
-	auto_lock: true,
+	enabled: false,
+	auto_lock: false,
 	min_gain_pct: 5,
 	rsrp_drop_db: 12,
 	sinr_drop_db: 8,
@@ -136,8 +136,8 @@ function load_cfg() {
 	let raw = read_json(CFG_FILE, {});
 	if (type(raw) != 'object') raw = {};
 	return {
-		enabled:        raw.enabled === false ? false : true,
-		auto_lock:      raw.auto_lock === false ? false : true,
+		enabled:        raw.enabled === true ? true : false,
+		auto_lock:      raw.auto_lock === true ? true : false,
 		min_gain_pct:   clamp(int(num(raw.min_gain_pct, DEFAULT_CFG.min_gain_pct)), 0, 50),
 		rsrp_drop_db:   clamp(int(num(raw.rsrp_drop_db, DEFAULT_CFG.rsrp_drop_db)), 5, 30),
 		sinr_drop_db:   clamp(int(num(raw.sinr_drop_db, DEFAULT_CFG.sinr_drop_db)), 3, 25),
@@ -174,7 +174,7 @@ function load_state() {
 			optimizing: false,
 			opt_pid: 0,
 			mode: 'auto',
-			last_reason: '尚未执行择优',
+			last_reason: '默认自动选频（手动执行锁定时才切换）',
 			last_opt_ts: 0,
 			last_unlock_ts: 0,
 			pending_reopt: false,
@@ -763,7 +763,7 @@ function run_optimize(trigger_reason, force) {
 
 		// Step 4: Choose winner (never downgrade a faster 3CC AUTO link to a slower locked link)
 		let use_lock = false;
-		if (cfg.auto_lock && best_locked) {
+		if ((force || cfg.auto_lock) && best_locked) {
 			let gain_ok = (best_locked.score >= auto_score * (1.0 + cfg.min_gain_pct / 100.0));
 			let anti_pingpong = (best_locked.pci == auto_pci && best_locked.bw >= auto_bw && best_locked.dl_mbps >= auto_dl * 0.95);
 			if (gain_ok || anti_pingpong) use_lock = true;
@@ -846,7 +846,7 @@ function primary_band(b) {
 }
 
 function run_daemon() {
-	append_log('u60-cell-opt 守护进程启动，等待基带就绪 (25s)...');
+	append_log('u60-cell-opt 守护进程启动（默认自动选频，仅手动触发锁小区），等待基带就绪 (25s)...');
 	sleep_s(25);
 
 	// Boot guard: if locked with no service or no WAN IPv4 (and not actively optimizing), immediately unlock!
@@ -854,7 +854,7 @@ function run_daemon() {
 	let boot_ml = get_modem_lock();
 	let boot_st = get_modem_snap();
 	if (!boot_state.optimizing && boot_ml.nr_locked && (!boot_st || !boot_st.modem || !boot_st.modem.registered || !boot_st.wan || !boot_st.wan.ipv4)) {
-		do_unlock('启动保护：锁小区状态下无网络/无 IP', true);
+		do_unlock('启动保护：锁小区状态下无网络/无 IP', false);
 	} else {
 		export_ui_state(boot_state, boot_st);
 	}
@@ -902,7 +902,7 @@ function run_daemon() {
 			if (!reg || !has_wan) {
 				oos_sec += 15;
 				if (oos_sec >= cfg.oos_unlock_sec) {
-					do_unlock(sprintf('脱网保护：连续 %ds 无服务/无 IP', oos_sec), cfg.enabled);
+					do_unlock(sprintf('脱网保护：连续 %ds 无服务/无 IP', oos_sec), false);
 					oos_sec = 0; low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
 				}
 				continue;
@@ -927,13 +927,13 @@ function run_daemon() {
 				}
 
 				if (low_rsrp_cnt >= 4) {
-					do_unlock(sprintf('位置移动/信号衰减: RSRP %.1f→%.1f dBm', bl.rsrp, cur_rsrp), true);
+					do_unlock(sprintf('位置移动/信号衰减: RSRP %.1f→%.1f dBm', bl.rsrp, cur_rsrp), cfg.auto_lock);
 					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
 				} else if (low_sinr_cnt >= 5) {
-					do_unlock(sprintf('干扰恶化/位置移动: SINR %.1f→%.1f dB', bl.sinr, cur_sinr), true);
+					do_unlock(sprintf('干扰恶化/位置移动: SINR %.1f→%.1f dB', bl.sinr, cur_sinr), cfg.auto_lock);
 					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
 				} else if (drift_cnt >= 3) {
-					do_unlock(sprintf('小区/TAC 漂移: PCI %d→%d, TAC %s→%s', locked_pci, cur_pci, bl.tac, cur_tac), true);
+					do_unlock(sprintf('小区/TAC 漂移: PCI %d→%d, TAC %s→%s', locked_pci, cur_pci, bl.tac, cur_tac), cfg.auto_lock);
 					low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
 				}
 			}
@@ -942,7 +942,14 @@ function run_daemon() {
 
 		// Unlocked (AUTO) mode
 		oos_sec = 0; low_rsrp_cnt = 0; low_sinr_cnt = 0; drift_cnt = 0;
-		if (!cfg.enabled) { auto_tac_cnt = 0; auto_move_cnt = 0; continue; }
+		if (!cfg.enabled || !cfg.auto_lock) {
+			auto_tac_cnt = 0; auto_move_cnt = 0;
+			if (st.pending_reopt) {
+				st.pending_reopt = false;
+				save_state(st, true);
+			}
+			continue;
+		}
 
 		// Pending re-optimization after movement unlock
 		if (st.pending_reopt && reg && has_wan) {
