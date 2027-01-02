@@ -69,15 +69,7 @@ function fmt_ymd_ts(ts) {
 
 function is_valid_ymd(ymd) {
 	if (!ymd || !match(ymd, /^20[2-9][0-9]-[0-9]{2}-[0-9]{2}$/)) return false;
-	return int(num(substr(ymd, 0, 4), 0)) >= 2026;
-}
-
-function already_queried_today(st, today) {
-	if (!is_valid_ymd(today)) return false;
-	if (st.last_auto_date == today || st.last_attempt_date == today) return true;
-	let uts = num(st.updated_ts, 0);
-	if (uts > 0 && fmt_ymd_ts(uts) == today) return true;
-	return false;
+	return int(substr(ymd, 0, 4), 10) >= 2026;
 }
 
 function pid_alive(pid) {
@@ -95,6 +87,14 @@ function num(v, defval) {
 		try { return json(s); } catch (e) { return defval; }
 	}
 	return defval;
+}
+
+function already_queried_today(st, today) {
+	if (!is_valid_ymd(today)) return false;
+	if (st.last_auto_date == today || st.last_attempt_date == today) return true;
+	let uts = num(st.updated_ts, 0);
+	if (uts > 0 && fmt_ymd_ts(uts) == today) return true;
+	return false;
 }
 
 function sh_out(cmd) {

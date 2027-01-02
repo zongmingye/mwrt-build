@@ -340,15 +340,9 @@ def patch_u60_ctl(root: Path) -> None:
     s = s.replace(anchor_fn, SHARED_UCODE_HELPERS + "\n" + anchor_fn, 1)
 
     # 2. Populate ids_csv in save_scr_sms_cache()
-    anchor_save = (
-        "function save_scr_sms_cache(obj) {\n"
-        "\t// Publish here only. Callers may refresh concurrently and must not re-publish stdout.\n"
-        "\treturn writeJsonAtomic(SCR_SMS_CACHE, obj);\n"
-        "}"
-    )
+    anchor_save = "function save_scr_sms_cache(obj) {\n"
     repl_save = (
         "function save_scr_sms_cache(obj) {\n"
-        "\t// Publish here only. Callers may refresh concurrently and must not re-publish stdout.\n"
         "\tif (obj && type(obj.messages) == 'array') {\n"
         "\t\tfor (let m in obj.messages) {\n"
         "\t\t\tif (!m) continue;\n"
@@ -356,8 +350,6 @@ def patch_u60_ctl(root: Path) -> None:
         "\t\t\tm.ids_csv = join(',', ids_a);\n"
         "\t\t}\n"
         "\t}\n"
-        "\treturn writeJsonAtomic(SCR_SMS_CACHE, obj);\n"
-        "}"
     )
     assert anchor_save in s, f"missing save_scr_sms_cache anchor in {p}"
     s = s.replace(anchor_save, repl_save, 1)
