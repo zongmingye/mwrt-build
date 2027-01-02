@@ -65,7 +65,7 @@ function wmo_desc(code) {
 function weekday_cn(date_str, idx) {
 	if (idx == 0) return '今天';
 	if (idx == 1) return '明天';
-	let m = match(date_str ?? '', /^(\d{4})-(\d{2})-(\d{2})/);
+	let m = match(date_str ?? '', /^([0-9]{4})-([0-9]{2})-([0-9]{2})/);
 	if (!m) return sprintf('第%d天', idx + 1);
 	let y = int(m[1]), mo = int(m[2]), d = int(m[3]);
 	const t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
@@ -91,7 +91,7 @@ function write_state(lines) {
 function parse_cn_loc(loc) {
 	if (!loc) return null;
 	let clean = replace(loc, /·/g, ' ');
-	let raw_parts = split(trim(clean), /\s+/);
+	let raw_parts = split(trim(clean), /[ \t\r\n]+/);
 	let parts = [];
 	for (let p in raw_parts) {
 		p = trim(p);
@@ -120,7 +120,7 @@ function detect_egress_city() {
 	/* 2. Query myip.ipip.net directly (same authoritative domestic source as u60-ctl 出口查询) */
 	let ipip = http_get('https://myip.ipip.net', '-4');
 	if (ipip) {
-		let m = match(ipip, /来自于(：|:)\s*(.+)$/);
+		let m = match(ipip, /来自于(：|:)[ \t]*(.+)$/);
 		if (m) {
 			let parsed = parse_cn_loc(m[2]);
 			if (parsed && parsed.city) return parsed;
@@ -266,8 +266,16 @@ if (cmd == 'set') {
 	exit(do_refresh());
 } else if (cmd == 'daemon') {
 	sleep(4000);
+	let fail_cnt = 0;
 	while (true) {
 		let rc = do_refresh();
-		sleep(rc == 0 ? 1800000 : 60000);
+		if (rc == 0) {
+			fail_cnt = 0;
+			sleep(1800000);
+		} else {
+			fail_cnt++;
+			let wait_ms = (fail_cnt == 1) ? 60000 : ((fail_cnt == 2) ? 300000 : 900000);
+			sleep(wait_ms);
+		}
 	}
 }

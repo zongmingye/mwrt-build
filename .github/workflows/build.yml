@@ -243,6 +243,9 @@ jobs:
           cp ../self/tools/u60-weather-ctl rootfs-overlay/usr/sbin/u60-weather-ctl
           cp ../self/tools/u60-usage/u60-usage-ctl rootfs-overlay/usr/sbin/u60-usage-ctl
           cp ../self/tools/u60-net-opt rootfs-overlay/usr/sbin/u60-net-opt
+          mkdir -p rootfs-overlay/etc/hotplug.d/iface
+          cp ../self/tools/95-u60-net-opt rootfs-overlay/etc/hotplug.d/iface/95-u60-net-opt
+          chmod 0755 rootfs-overlay/etc/hotplug.d/iface/95-u60-net-opt
           cp ../self/tools/u60-self-test.sh rootfs-overlay/usr/sbin/u60-self-test
           python3 ../self/tools/patch-u60-wifi-lowlat.py rootfs-overlay/usr/sbin/u60-wifi-mgr rootfs-overlay/usr/libexec/u60-wifi-hapd.sh
           python3 ../self/tools/patch-u60-wifi-idle.py .
@@ -290,7 +293,25 @@ jobs:
           START=95
           STOP=10
           start() {
-              (sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-zram-ui-sync >/dev/null 2>&1 || true; /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true; /usr/sbin/u60-usage-ctl refresh-ui >/dev/null 2>&1 || true; sleep 15; /usr/sbin/u60-net-opt; /usr/sbin/u60-usage-ctl boot-auto >/dev/null 2>&1 || true) >/dev/null 2>&1 &
+              (
+                  sleep 15
+                  /usr/sbin/u60-net-opt
+                  /usr/sbin/u60-zram-ui-sync >/dev/null 2>&1 || true
+                  /usr/sbin/u60-wifi-mgr nfc-toggle 0 >/dev/null 2>&1 || true
+                  /usr/sbin/u60-usage-ctl refresh-ui >/dev/null 2>&1 || true
+                  if [ ! -f /data/openwrt-custom/state/nas-mode-user-set ] && [ -x /usr/sbin/u60-nas-ctl ]; then
+                      _np="$(qmicli -d qrtr://3 --nas-get-system-selection-preference 2>/dev/null || :)"
+                      if printf '%s\n' "$_np" | grep -q "Network selection preference: 'automatic'"; then
+                          if ! printf '%s\n' "$_np" | grep -q "Mode preference: 'lte, 5gnr'" || \
+                             ! printf '%s\n' "$_np" | grep -q "Acquisition order preference: '5gnr"; then
+                              /usr/sbin/u60-nas-ctl set-mode 5g_4g >/dev/null 2>&1 || true
+                          fi
+                      fi
+                  fi
+                  sleep 15
+                  /usr/sbin/u60-net-opt
+                  /usr/sbin/u60-usage-ctl boot-auto >/dev/null 2>&1 || true
+              ) >/dev/null 2>&1 &
           }
           NETOPT
           chmod 0755 rootfs-overlay/etc/init.d/u60-net-opt
@@ -303,7 +324,11 @@ jobs:
           USE_PROCD=1
 
           start_service() {
+              local _tz
+              _tz="$(tr -d '\r\n' < /etc/TZ 2>/dev/null)"
+              [ -n "$_tz" ] || _tz="CST-8"
               procd_open_instance
+              procd_set_param env TZ="$_tz"
               procd_set_param command /usr/sbin/u60-weather-ctl daemon
               procd_set_param respawn 3600 10 5
               procd_close_instance
@@ -391,6 +416,7 @@ jobs:
           done
           bash -n scripts/build-from-source.sh
           sh -n rootfs-overlay/usr/bin/tcpdump-full
+          sh -n rootfs-overlay/etc/hotplug.d/iface/95-u60-net-opt
           # Verify all custom features are present & zero Bluetooth/OpenClash/WireGuard bloat leaked
           for sym in SUB_USAGE SUB_CELLOPT SUB_WEATHER SUB_STK SUB_DIALER ACT_USAGE_QUERY usage_draw_3col ACT_CELLOPT_RUN ACT_STK_MENU_SEL ACT_STK_PAGE ACT_WEATHER_CITY_SET ACT_SMS_BATCH_DEL ACT_SMS_REPLY_OPEN ACT_SMS_REPLY_SEND ACT_VOICE_DTMF_KEY; do
             grep -q "$sym" native-screen/src/ui_main.c || { echo "missing $sym in ui_main.c"; exit 1; }
@@ -494,6 +520,7 @@ jobs:
           grep -q '^rootfs/usr/sbin/u60-weather-ctl$' /tmp/pkg.list || { echo "missing u60-weather-ctl in installer"; exit 1; }
           grep -q '^rootfs/usr/sbin/u60-usage-ctl$' /tmp/pkg.list || { echo "missing u60-usage-ctl in installer"; exit 1; }
           grep -q '^rootfs/usr/sbin/u60-net-opt$' /tmp/pkg.list || { echo "missing u60-net-opt in installer"; exit 1; }
+          grep -q '^rootfs/etc/hotplug.d/iface/95-u60-net-opt$' /tmp/pkg.list || { echo "missing 95-u60-net-opt hotplug in installer"; exit 1; }
           grep -q '^rootfs/usr/sbin/u60-self-test$' /tmp/pkg.list || { echo "missing u60-self-test in installer"; exit 1; }
           grep -q '^rootfs/usr/sbin/u60-cell-opt$' /tmp/pkg.list || { echo "missing u60-cell-opt in installer"; exit 1; }
           grep -q '^rootfs/etc/rc.d/S96u60-cell-opt$' /tmp/pkg.list || { echo "missing S96u60-cell-opt in installer"; exit 1; }

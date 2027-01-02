@@ -191,6 +191,8 @@ function load_state() {
 }
 
 function get_modem_snap() {
+	let j = read_json('/tmp/u60-state.json', null);
+	if (j && type(j) == 'object' && j.modem) return j;
 	let out = sh_out('u60-ctl status 2>/dev/null');
 	if (!out) return null;
 	try { return json(out); } catch (e) { return null; }
@@ -867,25 +869,27 @@ function run_daemon() {
 	let auto_move_cnt = 0;
 	let tick = 0;
 
+	let sleep_iv = 15;
 	while (true) {
-		sleep_s(15);
+		sleep_s(sleep_iv);
 		tick++;
 
 		let cfg = load_cfg();
 		let st = load_state();
-		if (st.optimizing) continue;
+		if (st.optimizing) { sleep_iv = 15; continue; }
 
 		let snap = get_modem_snap();
-		if (!snap || !snap.modem) continue;
+		if (!snap || !snap.modem) { sleep_iv = 15; continue; }
 
-		// Keep touchscreen summary fresh every 15s
+		// Keep touchscreen summary fresh
 		export_ui_state(st, snap);
 
 		// Never disturb active voice calls
-		if (snap.voice_state && snap.voice_state != 'idle') continue;
+		if (snap.voice_state && snap.voice_state != 'idle') { sleep_iv = 15; continue; }
 
 		let ml = get_modem_lock();
 		let is_locked = !!ml.nr_locked;
+		sleep_iv = (!is_locked && (!cfg.enabled || !cfg.auto_lock)) ? 60 : 15;
 		let reg = !!snap.modem.registered;
 		let has_wan = !!(snap.wan && snap.wan.ipv4 && snap.wan.ipv4 != '');
 		let cur_rsrp = num(snap.modem.rsrp, -140);

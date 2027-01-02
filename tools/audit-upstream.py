@@ -56,6 +56,7 @@ WATCHLIST = {
     "sms-merge": [
         "rootfs-overlay/usr/bin/u60-ctl",
         "rootfs-overlay/usr/sbin/u60-modemd",
+        "rootfs-overlay/usr/sbin/u60-bark",
         "native-screen/include/state.h",
         "native-screen/src/state.c",
     ],
@@ -98,6 +99,7 @@ COPY_FILES = [
     "native-screen/include/state.h",
     "native-screen/src/state.c",
     "rootfs-overlay/usr/sbin/u60-modemd",
+    "rootfs-overlay/usr/sbin/u60-bark",
     "src/u60-voiced.c",
     "scripts/build-from-source.sh",
     "configs/u60-b31-stage5.config",
@@ -504,8 +506,9 @@ def check_invariants(root: Path, stage: str, res: AuditResult) -> None:
     else:
         res.ok("Invariant 8: Wi-Fi Idle-Sleep & Wake Safety", "SW_CLEAR_FLUSH_MODE + idle-wake-fix + u60-net-opt + wifi.js guards")
 
-    # 9. Long SMS Concatenation & Merge
+    # 9. Long SMS Concatenation & Merge + Usage Query Bark/Wake Suppression
     modemd = read("rootfs-overlay/usr/sbin/u60-modemd")
+    bark = read("rootfs-overlay/usr/sbin/u60-bark")
     state_h = read("native-screen/include/state.h")
     state_c = read("native-screen/src/state.c")
     errs = []
@@ -518,9 +521,11 @@ def check_invariants(root: Path, stage: str, res: AuditResult) -> None:
     if not modemd:
         errs.append("missing u60-modemd")
     else:
-        for tok in ("u60-sms-merge-v1", "prev_sms_raw_cnt"):
+        for tok in ("u60-sms-merge-v1", "prev_sms_raw_cnt", ".u60-usage-querying"):
             if tok not in modemd:
                 errs.append(f"u60-modemd missing {tok}")
+    if bark and ".u60-usage-querying" not in bark:
+        errs.append("u60-bark missing .u60-usage-querying guard")
     if not state_h:
         errs.append("missing native-screen/include/state.h")
     else:
@@ -536,7 +541,7 @@ def check_invariants(root: Path, stage: str, res: AuditResult) -> None:
     if errs:
         res.fail("Invariant 9: Long SMS Merge", "; ".join(errs))
     else:
-        res.ok("Invariant 9: Long SMS Merge", "u60-ctl + u60-modemd + state.h/c + wlines[160] active")
+        res.ok("Invariant 9: Long SMS Merge", "u60-ctl + u60-modemd/bark + state.h/c + wlines[160] active")
 
 
 def render_report(

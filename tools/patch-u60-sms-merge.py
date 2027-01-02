@@ -532,6 +532,8 @@ def patch_u60_modemd(root: Path) -> None:
     s = s.replace(old_best, new_best, 1)
 
     old_sig = (
+        "\t\t\tfs.writefile('/tmp/u60-wake-sms', wake_tok + '\\n');\n"
+        "\t\t\tsystem('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');\n"
         "\t\t\tif (fs.access(BARK_CFG))\n"
         "\t\t\t\tsystem('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');\n"
         "\t\t}\n"
@@ -541,8 +543,12 @@ def patch_u60_modemd(root: Path) -> None:
         "\tprev_sms_time = cached_slow.sms_latest_time;"
     )
     new_sig = (
-        "\t\t\tif (fs.access(BARK_CFG))\n"
-        "\t\t\t\tsystem('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');\n"
+        "\t\t\tif (!fs.access('/tmp/.u60-usage-querying')) {\n"
+        "\t\t\t\tfs.writefile('/tmp/u60-wake-sms', wake_tok + '\\n');\n"
+        "\t\t\t\tsystem('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');\n"
+        "\t\t\t\tif (fs.access(BARK_CFG))\n"
+        "\t\t\t\t\tsystem('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');\n"
+        "\t\t\t}\n"
         "\t\t} else if (length(items) != prev_sms_raw_cnt || length(cached_slow.sms_latest_text) != prev_sms_latest_len) {\n"
         "\t\t\tsystem('/usr/bin/u60-ctl sms-list >/dev/null 2>&1');\n"
         "\t\t}\n"
@@ -556,7 +562,53 @@ def patch_u60_modemd(root: Path) -> None:
     assert old_sig in s, f"missing prev_sms_sig anchor in {p}"
     s = s.replace(old_sig, new_sig, 1)
 
+    old_sms_now = (
+        "\tif (cached_slow.sms_count > 0) {\n"
+        "\t\tlet sig = `${cached_slow.sms_count}|${cached_slow.sms_latest_time}|${cached_slow.sms_latest_sender}`;\n"
+        "\t\tlet wake_tok = (cached_slow.sms_latest_time != '') ? `ts:${cached_slow.sms_latest_time}` : sig;\n"
+        "\t\tfs.writefile('/tmp/u60-wake-sms', wake_tok + '\\n');\n"
+        "\t\tsystem('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');\n"
+        "\t}\n"
+        "\tif (fs.access(BARK_CFG))\n"
+        "\t\tsystem('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');"
+    )
+    new_sms_now = (
+        "\tif (cached_slow.sms_count > 0 && !fs.access('/tmp/.u60-usage-querying')) {\n"
+        "\t\tlet sig = `${cached_slow.sms_count}|${cached_slow.sms_latest_time}|${cached_slow.sms_latest_sender}`;\n"
+        "\t\tlet wake_tok = (cached_slow.sms_latest_time != '') ? `ts:${cached_slow.sms_latest_time}` : sig;\n"
+        "\t\tfs.writefile('/tmp/u60-wake-sms', wake_tok + '\\n');\n"
+        "\t\tsystem('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');\n"
+        "\t}\n"
+        "\tif (fs.access(BARK_CFG) && !fs.access('/tmp/.u60-usage-querying'))\n"
+        "\t\tsystem('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');"
+    )
+    assert old_sms_now in s, f"missing --sms-now anchor in {p}"
+    s = s.replace(old_sms_now, new_sms_now, 1)
+
+    old_bark_poll = "if (fs.access('/data/openwrt-custom/state/bark.json'))\n"
+    new_bark_poll = "if (fs.access('/data/openwrt-custom/state/bark.json') && !fs.access('/tmp/.u60-usage-querying'))\n"
+    if old_bark_poll in s:
+        s = s.replace(old_bark_poll, new_bark_poll)
+
     p.write_text(s, "utf-8")
+    print(f"[patch-u60-sms-merge] Patched {p}")
+
+
+def patch_u60_bark(root: Path) -> None:
+    p = resolve(root, "rootfs-overlay/usr/sbin/u60-bark", "usr/sbin/u60-bark")
+    if not p.is_file():
+        return
+    s = p.read_text("utf-8")
+    if MARKER in s:
+        print(f"[patch-u60-sms-merge] Already patched: {p}")
+        return
+    old = "} else if (cmd == 'check') {\n"
+    new = (
+        "} else if (cmd == 'check') {\n"
+        "\tif (fs.access('/tmp/.u60-usage-querying')) exit(0); /* u60-sms-merge-v1 */\n"
+    )
+    assert old in s, f"missing cmd == 'check' anchor in {p}"
+    p.write_text(s.replace(old, new, 1), "utf-8")
     print(f"[patch-u60-sms-merge] Patched {p}")
 
 
@@ -657,6 +709,7 @@ def main() -> int:
     root = Path(sys.argv[1])
     patch_u60_ctl(root)
     patch_u60_modemd(root)
+    patch_u60_bark(root)
     patch_state_h(root)
     patch_state_c(root)
     return 0

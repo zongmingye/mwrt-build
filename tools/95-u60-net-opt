@@ -1,0 +1,9 @@
+#!/bin/sh
+# Re-apply rmnet_data0 txqueuelen, RPS/XPS & IRQ tuning after cellular WAN reconnect
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+    wan|wan6)
+        [ -x /usr/sbin/u60-net-opt ] && (/usr/sbin/u60-net-opt >/dev/null 2>&1 &)
+        ;;
+esac
+exit 0
